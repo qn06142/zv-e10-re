@@ -29,6 +29,7 @@ Windows-native port of `ivica00/bionz-x-research` **Mod Loader v2 (`mlv2`)** and
 | **DCV Soft 50%** | `mods/dcv_soft/` | `.local/out/zve10-mods/dcv_soft/DcvSoft.mod` | `2,340` | `c02662e2d3ebcf2fd5e5a6fc3addb71537956a71ebab096a9e963bd8c07a963b` | Tmpfs bind-mount over `/usr/sabin/dcv_psf_table_movie{,_4k,_bayer}.bin` |
 | **Bitrate Boost** | `mods/bitrate_boost/` | `.local/out/zve10-mods/bitrate_boost/BitrateBoost.mod` | `4,500` | `69417d15e637e4038a4977bd60a111bce248192227fac3b2c01eb63252e7a839` | `BB_ROW_BASE_PA=0x03E8A620` (`config_start_param_avc`) |
 | **Movie NR** | `mods/movie_nr/` | `.local/out/zve10-mods/movie_nr/MovieNR.mod` | `4,496` | `7d028783aab6e87c89804822671e0ddda7cb1a40be60c8edd611fff266657e83` | `NR_GOT_SLOT_PA=0x0463CB48`, `NR_WORK_VA=0x643C4540`, `CS_PTR_NR_PA=0x045D1338` (idx 131), `CS_IS_PAL_PA=0x043BD430`, live `0x03CB88` / `0x051554` |
+| **ISO Min SS** | `mods/iso_min_ss/` | `.local/out/zve10-mods/iso_min_ss/IsoMinSS.mod` | `1,268` | `91342824bd1036c3203e4b083890b3b05429ac52df67070dd429a07655b928ac` | `MINSS_MODE_PA=0x0448E734`, `MINSS_DENOM_PA=0x0448E738`, `MINSS_NUMER_PA=0x0448E73C` (`CheckSetIsoAutoMinShutSpeed` `0x4104`); SMNU `1/60s`–`1/2000s` |
 
 Shared Python helpers ported from upstream live in `mods/tools/`.
 
@@ -45,6 +46,7 @@ Shared Python helpers ported from upstream live in `mods/tools/`.
 .\.venv\Scripts\python.exe -B mods/dcv_soft/build_zve10.py --out .local/out/zve10-mods/dcv_soft
 .\.venv\Scripts\python.exe -B mods/bitrate_boost/build_zve10.py --out .local/out/zve10-mods/bitrate_boost
 .\.venv\Scripts\python.exe -B mods/movie_nr/build_zve10.py --out .local/out/zve10-mods/movie_nr
+.\.venv\Scripts\python.exe -B mods/iso_min_ss/build_zve10.py --out .local/out/zve10-mods/iso_min_ss
 ```
 
 ## Offline Unicorn Verification Commands
@@ -59,14 +61,15 @@ Shared Python helpers ported from upstream live in `mods/tools/`.
 .\.venv\Scripts\python.exe -B mods/dcv_soft/test_mod_v2_unicorn.py .local/out/zve10-mods/dcv_soft/DcvSoft.mod
 .\.venv\Scripts\python.exe -B mods/bitrate_boost/test_mod_v2_unicorn.py .local/out/zve10-mods/bitrate_boost/BitrateBoost.mod
 .\.venv\Scripts\python.exe -B mods/movie_nr/test_mod_v2_unicorn.py .local/out/zve10-mods/movie_nr/MovieNR.mod
+.\.venv\Scripts\python.exe -B mods/iso_min_ss/test_mod_v2_unicorn.py .local/out/zve10-mods/iso_min_ss/IsoMinSS.mod
 .\.venv\Scripts\python.exe -B mods/mlv2/test_gui_launcher_unicorn.py
 ```
 
 ## Live Camera Deployment & Verification
 
-- **RAM-only USB deploy (`mods/mlv2/deploy_zve10_ram.py`):** Stages `mlv2_guard`, `mlv2.req`, `core.bin`, and all 7 `.mod` files into `/tmp_bt` via `SenserPlatformBackend` (`dev.writeFile`), verifies all MD5s on-camera, and installs `mlv2` hooks into `im.elf` RAM (`DEPLOY_ZVE10_RAM_OK`; power cycle resets to stock).
+- **RAM-only USB deploy (`mods/mlv2/deploy_zve10_ram.py`):** Stages `mlv2_guard`, `mlv2.req`, `core.bin`, and all 8 `.mod` files into `/tmp_bt` via `SenserPlatformBackend` (`dev.writeFile`), verifies all MD5s on-camera, and installs `mlv2` hooks into `im.elf` RAM (`DEPLOY_ZVE10_RAM_OK`; power cycle resets to stock).
 - **Version-screen GUI launcher (`mods/mlv2/gui_launcher.c`, `mods/mlv2/load_mods.sh`, `mods/mlv2/install_gui_launcher.py`):** Builds `mlv2_gui_payload.bin` (`288` B, `test_gui_launcher_unicorn.py` 5/5 PASS) and installs it to `/log/zve10-ram-loader/payload.bin` (backing up previous ZVOS launcher to `/log/mlv2/previous-zvos.payload.bin`). Pressing `Setup → Version → Up → Down → Left → Right → Up` shows `MODS ON`, mounts SD read-only (`/dev/mmca1` / `mmca10p1` / `250:11`) to copy `SD:\mods\*.mod`, falls back to `/log/mlv2/mods/*.mod`, and runs `mlv2_guard install`.
-- **Hardware verified on live Sony ZV-E10:** Live `mlv2` menu/hooks, `BitrateBoost` (`C1875.MP4` probed at `230.30 Mbps` 4K with `Short no-B` `I P P P P P` GOP), and Version-screen SD-automount GUI launcher verified.
+- **Hardware verified on live Sony ZV-E10:** Live `mlv2` menu/hooks, `BitrateBoost` (`C1875.MP4` probed at `230.30 Mbps` 4K with `Short no-B` `I P P P P P` GOP), `IsoMinSS` (ISO AUTO Min. SS clamping in `A` mode), and Version-screen SD-automount GUI launcher verified.
 
 ## Safety & Behaviour Notes
 

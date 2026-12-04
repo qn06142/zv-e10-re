@@ -40,6 +40,7 @@ MOD_FILES: list[Path] = [
     REPO_ROOT / ".local/out/zve10-mods/dcv_soft/DcvSoft.mod",
     REPO_ROOT / ".local/out/zve10-mods/bitrate_boost/BitrateBoost.mod",
     REPO_ROOT / ".local/out/zve10-mods/movie_nr/MovieNR.mod",
+    REPO_ROOT / ".local/out/zve10-mods/iso_min_ss/IsoMinSS.mod",
 ]
 
 
@@ -70,7 +71,7 @@ def _sh(raw, cmd: str, *, hard: float = 30.0) -> str:
 
 
 def stage_sd_card(drive: str | None = None) -> list[Path]:
-    """Copy the 7 .mod files to SD:/mods/ on a mounted camera SD card if present."""
+    """Copy the 8 .mod files to SD:/mods/ on a mounted camera SD card if present."""
     candidates: list[Path] = []
     if drive:
         candidates.append(Path(f"{drive.rstrip(':\\/')}:/"))

@@ -32,6 +32,7 @@ STAGE_SPECS: list[tuple[Path, str, bool]] = [
     (REPO_ROOT / ".local/out/zve10-mods/dcv_soft/DcvSoft.mod", "/tmp_bt/mods/DcvSoft.mod", False),
     (REPO_ROOT / ".local/out/zve10-mods/bitrate_boost/BitrateBoost.mod", "/tmp_bt/mods/BitrateBoost.mod", False),
     (REPO_ROOT / ".local/out/zve10-mods/movie_nr/MovieNR.mod", "/tmp_bt/mods/MovieNR.mod", False),
+    (REPO_ROOT / ".local/out/zve10-mods/iso_min_ss/IsoMinSS.mod", "/tmp_bt/mods/IsoMinSS.mod", False),
 ]
 
 
