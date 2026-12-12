@@ -15,6 +15,15 @@ ap.add_argument('--stream-base',type=lambda v:int(v,0),default=v1.SB)
 args=ap.parse_args();OUT=args.output.resolve();v1.ROOT=args.repo.resolve()
 v1.SB=args.stream_base;SB=v1.SB;CB=v1.CB;MB=v1.MB
 SELF=0x40030000;SM=0x40031000;STATE=0x40032000;MESSAGE=0x40033000
+manifest=json.loads((OUT/'manifest.json').read_text())
+superspeed=manifest.get('superspeed',False)
+zero_benchmark=manifest.get('zero_page_benchmark',False)
+ss_burst_packets=manifest.get('ss_burst_packets',1)
+common_image=(OUT/'libInfraUsbCmn.so' if superspeed else
+              v1.ROOT/'.local/dumps/camera_2025/usr/usr/lib/libInfraUsbCmn.so')
+desc_records=[(0x1cab8,512),(0x1cdb0,512)]
+if superspeed:
+ desc_records += [(0x1cb30,1024),(0x1ce28,1024)]
 
 class Case(v1.Case):
  def __init__(self,wait_errno=16,staging=0x1c2000,source=0x320000,alloc_errors=(),wait=0,submit=0,
@@ -35,7 +44,7 @@ class Case(v1.Case):
               (0x42000000,0x10000),(0x50000000,4096),(0x60000000,0x20000)]:u.mem_map(a,n)
   self.syms=v1.load(u,OUT/'yuy2_640_v24p.so',MB,self.imp)
   v1.load(u,args.streaming_image.resolve(),SB)
-  v1.load(u,v1.ROOT/'.local/dumps/camera_2025/usr/usr/lib/libInfraUsbCmn.so',CB)
+  v1.load(u,common_image,CB)
   if bad_guard:u.mem_write(SB+0x8e14,b'\x00')
   if bad_lifecycle_guard:u.mem_write(SB+0x7aa8,b'\x00')
   self.handlers[self.syms['get_base']]=self.getbase
@@ -51,6 +60,11 @@ class Case(v1.Case):
  def imported(self,name):
   u=self.u;a=[u.reg_read(r) for r in v1.R];sp=u.reg_read(UC_ARM_REG_SP)
   if name=='__errno_location':return 0x4003f000
+  if name=='syscall' and a[0]==263:
+   assert a[1]==1
+   self.clock_ns=getattr(self,'clock_ns',0)+100000
+   u.mem_write(a[2],struct.pack('<ii',*divmod(self.clock_ns,1000000000)))
+   return 0
   if name=='malloc':
    found=next((i for i,(_,size) in enumerate(self.free_blocks) if size>=a[0]),None)
    if found is None:p=super().imported(name);size=a[0]
@@ -60,7 +74,9 @@ class Case(v1.Case):
    if a[0] in self.alloc_sizes:self.free_blocks.append((a[0],self.alloc_sizes.pop(a[0])))
    return 0
   if name=='open':
-   path=v1.cstr(u,a[0]);return 10 if path.startswith('/proc/udm') else ((-1 if self.device_error else 11) if path=='/dev/stream' else -1)
+   path=v1.cstr(u,a[0])
+   if path=='/proc/udm/dmm_units':self.calls.append(('staging_lookup',));return 10
+   return (-1 if self.device_error else 11) if path=='/dev/stream' else -1
   if name=='read':
    s=(f'0401 0000050e 0002 01 01 00 01 00000001 {self.staging_base:08x} {self.staging:08x} 0001\n' if self.staging_present else 'Information on Units.\n').encode()
    u.mem_write(a[1],s);return len(s)
@@ -118,10 +134,110 @@ for kind,params in [('normal',{}),('code_guard',{'bad_guard':True}),('lifecycle_
  assert c.run('yuy2_status')==(kind=='normal'),kind
  if kind!='normal':assert before==bytes(c.u.mem_read(SB+0x7000,0x3000)),kind
  else:
-  for i,off in enumerate([0x1cab8,0x1cdb0]):
+  for i,(off,max_packet) in enumerate(desc_records):
    assert v1.word(c.u,CB+off)==77
    assert bytes(c.u.mem_read(v1.word(c.u,CB+off+4),77))==(OUT/'descriptors.bin').read_bytes()[i*77:(i+1)*77]
+   endpoint=v1.word(c.u,CB+off-8)
+   address,attributes,packet=struct.unpack('<BBH',c.u.mem_read(endpoint,4))
+   assert (address,attributes,packet)==(0x81,2,max_packet)
+   if max_packet==1024:
+    companion=v1.word(c.u,endpoint+16)
+    assert (companion==CB+0x125de)==(ss_burst_packets==1)
+    assert bytes(c.u.mem_read(companion,4))==bytes([ss_burst_packets-1,0,0,0])
+    assert bytes(c.u.mem_read(CB+0x125de,4))==b'\0'*4
  results.append('constructor:'+kind)
+
+if superspeed:
+ c=Case()
+ # Follow ptbl_did through each actual configuration and its VideoStreaming interface.
+ def video_table(did,speed_index):
+  did_record=v1.word(c.u,CB+0x1e1ec+4*did)
+  descriptor_table=v1.word(c.u,did_record+12)
+  config=v1.word(c.u,descriptor_table+16*speed_index+8)
+  interface_count=c.u.mem_read(config+2,1)[0]
+  interfaces=v1.word(c.u,config+4)
+  records=[]
+  for i in range(interface_count):
+   interface=interfaces+8*i
+   alt_count=c.u.mem_read(interface+1,1)[0]
+   alternates=v1.word(c.u,interface+4)
+   for j in range(alt_count):
+    alt=alternates+20*j
+    if bytes(c.u.mem_read(alt+8,2))==b'\x0e\x02' and v1.word(c.u,alt+12)==61:
+     records.append(alt+12-CB)
+  assert len(records)==1
+  return records[0]
+ assert [[video_table(did,speed) for speed in (0,2)] for did in (60,61)]==[
+  [0x1cdb0,0x1ce28],[0x1cab8,0x1cb30]]
+ results.append('constructor:both_dids_reference_the_verified_hs_and_ss_tables')
+
+ c=Case()
+ bos_offsets=[0x1ccfc+72,0x1ce44+72]
+ storage_bos=bytes(c.u.mem_read(CB+0x1c018+72,16))
+ assert c.run('yuy2_activate')==1
+ for addr in bos_offsets:
+  total,cap_count,usb2,ss,container=struct.unpack('<HBxIII',c.u.mem_read(CB+addr,16))
+  assert (total,cap_count,usb2,ss,container)==(22,2,CB+0x12588,CB+0x12378,0)
+  attrs,speeds,functionality,u1,u2=struct.unpack('<BxHBBH',c.u.mem_read(ss,8))
+  assert (attrs,speeds,functionality,u1,u2)==(0,0x0e,1,10,2047)
+ assert bytes(c.u.mem_read(CB+0x1c018+72,16))==storage_bos
+ results.append('constructor:streaming_bos_contains_the_working_storage_ss_capability')
+
+ kernel=(v1.ROOT/'.local/dumps/firmware/vmlinux.bin').read_bytes()
+ kernel_base,serializer,memcpy=0x60108000,0x602c08c4,0x6025ccc0
+ page=serializer&~4095
+ c.u.mem_map(page,4096)
+ c.u.mem_write(page,kernel[page-kernel_base:page-kernel_base+4096])
+ c.u.mem_map(memcpy&~4095,4096)
+ def copy_for_serializer():
+  dst,src,length=(c.u.reg_read(reg) for reg in v1.R[:3])
+  c.u.mem_write(dst,bytes(c.u.mem_read(src,length)))
+  return dst
+ c.handlers[memcpy]=copy_for_serializer
+ c.syms['make_bos_desc']=serializer
+ core,setup,buffer=0x40034000,0x40034100,0x40034200
+ for table in (0x1c018,0x1ccfc,0x1ce44):
+  v1.put(c.u,core+0x6c,CB+table)
+  c.u.mem_write(setup,struct.pack('<BBHHH',0x80,6,15<<8,0,255))
+  assert c.run('make_bos_desc',(core,setup,buffer))==22
+  wire=bytes(c.u.mem_read(buffer,22))
+  assert struct.unpack('<BBHB',wire[:5])==(5,15,22,2)
+  assert struct.unpack('<BBBI',wire[5:12])==(7,16,2,2)
+  assert struct.unpack('<BBBBHBBH',wire[12:])==(10,16,3,0,0x0e,1,10,2047)
+  c.u.mem_write(setup+6,struct.pack('<H',5))
+  assert c.run('make_bos_desc',(core,setup,buffer))==5
+ results.append('native_bos_serializer:storage_and_both_streaming_dids_return_matching_capabilities')
+
+ c=Case()
+ original_tables=[bytes(c.u.mem_read(CB+off,8)) for off,_ in desc_records]
+ v1.put(c.u,CB+bos_offsets[1]+8,CB+0x12378)
+ original_bos=[bytes(c.u.mem_read(CB+off,16)) for off in bos_offsets]
+ assert c.run('yuy2_activate')==0 and logs(c,'BOS_GUARD_FAILED')
+ assert [bytes(c.u.mem_read(CB+off,8)) for off,_ in desc_records]==original_tables
+ assert [bytes(c.u.mem_read(CB+off,16)) for off in bos_offsets]==original_bos
+ results.append('constructor:unexpected_bos_preserves_all_descriptor_tables')
+
+ c=Case()
+ original=[bytes(c.u.mem_read(CB+off,8)) for off,_ in desc_records]
+ endpoint=v1.word(c.u,CB+0x1cb30-8)
+ c.u.mem_write(endpoint+2,struct.pack('<H',512))
+ assert c.run('yuy2_activate')==0
+ assert [bytes(c.u.mem_read(CB+off,8)) for off,_ in desc_records]==original
+ assert logs(c,'DESC_GUARD_FAILED')
+ results.append('constructor:superspeed_endpoint_mismatch_preserves_all_four_tables')
+
+ if ss_burst_packets>1:
+  for offset in (0x1cce8+16,0x125de):
+   c=Case()
+   before=bytes(c.u.mem_read(SB+0x7000,0x3000))
+   c.u.mem_write(CB+offset,b'\x01')
+   tables=[bytes(c.u.mem_read(CB+off,8)) for off,_ in desc_records]
+   bos=[bytes(c.u.mem_read(CB+off,16)) for off in bos_offsets]
+   assert c.run('yuy2_activate')==0 and logs(c,'BURST_GUARD_FAILED')
+   assert before==bytes(c.u.mem_read(SB+0x7000,0x3000))
+   assert tables==[bytes(c.u.mem_read(CB+off,8)) for off,_ in desc_records]
+   assert bos==[bytes(c.u.mem_read(CB+off,16)) for off in bos_offsets]
+  results.append('constructor:foreign_companion_pointer_or_bytes_fail_without_installing')
 
 # Execute every real trampoline prefix and Thumb -> original-code continuation.
 c=Case();c.run('yuy2_activate')
@@ -135,15 +251,25 @@ for i,off in enumerate([0x7aa8,0x903e,0x8f9c,0x8dbe]):
  assert u.reg_read(UC_ARM_REG_PC)==SB+off+10
  results.append('trampoline:'+hex(off))
 
-c=Case().init();assert c.run('connect_hook',(STATE,MESSAGE))==0
+c=Case().init()
+if zero_benchmark:
+ c.u.mem_write(0x41000000,b'\xff'*614400)
+assert c.run('connect_hook',(STATE,MESSAGE))==0
 assert count(c,'ORIG:connect')==1 and count(c,'alloc')==1 and not count(c,'complete')
 assert c.run('start_hook',(SELF,))==0
 assert c.run('produce',(SELF,SELF))==0
 assert bytes(c.u.mem_read(0x41000000,614400))==(OUT/'expected-frame-00000.yuy2').read_bytes()
 assert ('submit',614400,0x30000000) in c.calls
+if manifest.get('ss_phase_timing'):
+ assert logs(c,'PHASE_US')==[('log','PHASE_US',100,100,100)]
 c.run('produce',(SELF,SELF));assert count(c,'alloc')==1
-assert c.u.mem_read(0x41000000+472*1280,1)==b'\xeb'
-results.append('producer:golden_frame_counter_and_owned_workspace')
+if zero_benchmark:
+ assert bytes(c.u.mem_read(0x41000000,614400))==bytes(614400)
+ assert count(c,'submit')==2 and not count(c,'sleep')
+ results.append('producer:repeated_zero_page_with_no_successful_frame_delay')
+else:
+ assert c.u.mem_read(0x41000000+472*1280,1)==b'\xeb'
+ results.append('producer:golden_frame_counter_and_owned_workspace')
 
 c=Case(alloc_errors=[4,4,0]).init();assert c.run('connect_hook',(STATE,MESSAGE))==0
 assert count(c,'alloc')==3 and c.calls.count(('sleep',150000))==2
@@ -226,6 +352,20 @@ for name,params in [('too_small',{'staging':0x100000}),('overlap',{'staging_base
  assert not count(c,'submit') and c.calls.count(('event',10))==1
  results.append('staging:'+name+'_rejected_before_dma_submission')
 
+if manifest.get('ss_staging_cache'):
+ c=Case().init();assert c.run('connect_hook',(STATE,MESSAGE))==0
+ for _ in range(16):assert c.run('produce',(SELF,SELF))==0
+ assert count(c,'staging_lookup')==1 and count(c,'submit')==16
+ c.staging_base=0x13000000
+ assert c.run('produce',(SELF,SELF))==4 and count(c,'submit')==16
+ assert logs(c,'STAGING_CHANGED') and count(c,'staging_lookup')==2
+ c=Case().init();c.run('connect_hook',(STATE,MESSAGE));assert c.run('produce',(SELF,SELF))==0
+ assert c.run('stop_hook',(SELF,))==0
+ c.staging_base=0x13000000
+ assert c.run('start_hook',(SELF,))==0 and c.run('produce',(SELF,SELF))==0
+ assert count(c,'staging_lookup')==2 and count(c,'submit')==2
+ results.append('staging_cache:bounded_refresh_and_lifecycle_invalidation')
+
 # Reproduce the hardware retry: old manager stopped with uncertain DMA,
 # then Ready connect supplies a different manager while gadget is closed.
 NEXT=SELF+0x5000
@@ -250,7 +390,8 @@ assert bytes(c.u.mem_read(0x41000000,614400))==before and count(c,'submit')==1
 assert v1.word(c.u,c.syms['in_flight'])==1
 results.append('restart:pinned_source_immutable_until_driver_completion')
 c.wait=0;assert c.run('produce',(NEXT,NEXT))==0
-assert count(c,'submit')==2 and bytes(c.u.mem_read(0x41000000+640*472*2,len(sentinel)))!=sentinel
+assert count(c,'submit')==2
+assert (bytes(c.u.mem_read(0x41000000+640*472*2,len(sentinel)))==sentinel)==zero_benchmark
 assert count(c,'alloc')==1 and count(c,'map')==1 and not count(c,'free')
 results.append('restart:completion_allows_reuse_without_reallocation')
 # Repeated alternating manager lifetimes consume only one configured unit.
@@ -286,12 +427,16 @@ assert count(c,'submit')==1 and count(c,'judge')==judges
 assert not count(c,'event') and not count(c,'ORIG:stop')
 assert v1.word(c.u,c.syms['in_flight'])==1 and v1.word(c.u,c.syms['manager'])==SELF
 assert v1.word(c.u,c.syms['recovering'])==0
+if zero_benchmark:
+ fast_polls=manifest.get('ss_fast_busy_polls',0)
+ assert [x[1] for x in c.calls if x[0]=='sleep'][-100:]==[125]*fast_polls+[1000]*(100-fast_polls)
 results.append('host_idle:100_busy_polls_preserve_source_and_never_notify_stop')
 c.wait=0;assert c.run('produce',(SELF,SELF))==0
 assert count(c,'submit')==2 and logs(c,'HOST_RESUMED')[-1][2]==100
 assert count(c,'alloc')==1 and count(c,'map')==1 and not count(c,'free')
-assert bytes(c.u.mem_read(0x41000000,614400))!=before
-results.append('host_reopen:completion_resumes_counter_on_same_manager_and_source')
+assert (bytes(c.u.mem_read(0x41000000,614400))==before)==zero_benchmark
+results.append('host_reopen:completion_resumes_on_same_manager_and_source' if zero_benchmark else
+               'host_reopen:completion_resumes_counter_on_same_manager_and_source')
 for cycle in range(3):
  c.wait=1
  for _ in range(25):assert c.run('produce',(SELF,SELF))==4
@@ -332,7 +477,7 @@ before=list(c.calls);frame_count=v1.word(c.u,c.syms['frames'])
 assert c.run('yuy2_activate')==1 and c.calls==before
 assert v1.word(c.u,c.syms['frames'])==frame_count
 results.append('persistent:activation_is_idempotent_without_counter_or_source_reset')
-metadata=json.loads((OUT/'libInfraStreamingUsb.persistent.persistent.json').read_text())
+metadata=json.loads(args.streaming_image.with_suffix('.persistent.json').read_text())
 for fail in [False,True]:
  c=Case(bad_guard=fail)
  v1.put(c.u,SB+metadata['activation_got'],c.syms['yuy2_activate'])

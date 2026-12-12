@@ -6,6 +6,12 @@
 
 #define BIT(n) (1U << (n))
 
+/* ---- SYSV timing ---- */
+#define SYSV_MODE               0xf3402010U
+#define SYSV_PHASE_DELAY        0xf340203cU
+#define SYSV_COUNTER_H          0xf3402094U
+#define SYSV_COUNTER_V          0xf3402098U
+
 /* ---- Power-Save & PMU ---- */
 #define DDRCB_PSAVE_BASE        0xf0105000U
 #define DDRCB_PSAVE_CFG0        (DDRCB_PSAVE_BASE + 0x068U)
@@ -89,6 +95,10 @@ enum soc_clk_id {
 #define CAMCORE_BLK_EN(b)       ((b) + 0x110U)
 
 #define SGC1_CORE_BASE          0xf3120200U
+#define IIF0_SGC2_ENABLE        (SGC1_TOP_BASE + 0x300U)
+#define IIF0_SGC2_REQUEST       (SGC1_TOP_BASE + 0x310U)
+#define IIF0_SGC3_ENABLE        (SGC1_TOP_BASE + 0x400U)
+#define IIF0_SGC3_REQUEST       (SGC1_TOP_BASE + 0x410U)
 #define SGC1_TRIG_MODE          (SGC1_CORE_BASE + 0x008U) /* bit0: 1=master, 0=ext */
 #define SGC1_CORE_CFG           (SGC1_CORE_BASE + 0x00cU)
 #define SGC1_START_CTRL         (SGC1_CORE_BASE + 0x010U) /* bit 0: run, bit 8: slave */
@@ -287,7 +297,13 @@ enum dfe_irq_channel {
 #define DFE_DRVSGC0_NLR_FRAC    (DFE_DRVSGC0_BASE + 0x0acU)
 
 #define DFE_RCVSGC_BASE         0xfc0a1200U
+#define DFE_RCVSGC_HV_LATCH     (DFE_RCVSGC_BASE + 0x014U)
+#define DFE_RCVSGC_HV_COUNT     (DFE_RCVSGC_BASE + 0x018U)
+#define DFE_RCVSGC_FRAME_LATCH  (DFE_RCVSGC_BASE + 0x01cU)
+#define DFE_RCVSGC_FRAME_COUNT  (DFE_RCVSGC_BASE + 0x028U)
 #define DFE_LNKSGC_BASE         0xfc0a1300U
+#define DFE_LNKSGC_DPATH        (DFE_LNKSGC_BASE + 0x00cU)
+#define DFE_LNKSGC_BOF          (DFE_LNKSGC_BASE + 0x0dcU)
 #define DFE_ZPD_SGC_BASE        0xfc0a1400U
 #define DFE_IFMT_WIN_BASE       0xfc0a1c00U
 #define DFE_SIF_BASE            0xfc0a3000U
@@ -295,6 +311,7 @@ enum dfe_irq_channel {
 #define DFE_SIF2_CTRL           (DFE_SIF_BASE + 0x200U)
 #define DFE_SIF2_CFG            (DFE_SIF_BASE + 0x204U)
 #define DFE_SIF2_LANE_MAP       (DFE_SIF_BASE + 0x208U)
+#define DFE_SIF2_STATUS         (DFE_SIF_BASE + 0x210U)
 #define DFE_SIF2_TRIG           (DFE_SIF_BASE + 0x214U)
 #define DFE_SIF3_EN             (DFE_SIF_BASE + 0x300U)
 
@@ -307,7 +324,6 @@ enum dfe_irq_channel {
 
 #define DFE_AIF_TOP_BASE        0xfc0a9000U
 #define DFE_AIF_TOP_RESET       (DFE_AIF_TOP_BASE + 0x000U)
-#define DFE_AIF_TOP_EN          (DFE_AIF_TOP_BASE + 0x004U)
 
 #define DFE_RDCW0_BASE          0xfc0a9200U
 #define DFE_RDCW0_CTL           (DFE_RDCW0_BASE + 0x000U)
@@ -330,6 +346,10 @@ enum dfe_irq_channel {
 #define SLVSEC_PORT_BASE(p)     (SLVSEC_BASE + ((p) * 0x100U))
 #define SLVSEC_PORT_STOP(p)     (SLVSEC_PORT_BASE(p) + 0x04cU)
 #define SLVSEC_PORT_START(p)    (SLVSEC_PORT_BASE(p) + 0x050U)
-#define SLVSEC_PORT_LOCK(p)     (SLVSEC_PORT_BASE(p) + 0x0b0U)
+#define SLVSEC_PORT_LOCK(p)     (SLVSEC_PORT_BASE(p) + 0x080U)
+#define SLVSEC_PORT_LANE_MASK   0x0fU
+#define SLVSEC_PORT_ERROR(p)    (SLVSEC_PORT_BASE(p) + 0x0b0U)
+#define SLVSEC_PORT_ERR_COUNT(p) (SLVSEC_PORT_BASE(p) + 0x0b4U)
+#define SLVSEC_PORT_HEADER_STATUS(p) (SLVSEC_PORT_BASE(p) + 0x0c0U)
 
 #endif /* CXD90057_HW_H */

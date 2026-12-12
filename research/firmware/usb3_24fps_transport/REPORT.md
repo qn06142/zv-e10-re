@@ -74,7 +74,7 @@ Memory dump of `0x1cce8`:
 - `bmAttributes = 0x02` (Bulk Transfer)
 - `wMaxPacketSize = 0x0400` (**1024 bytes**, standard USB 3.0 Bulk packet size)
 - `bInterval = 0x02`
-- `bMaxBurst = 0x02` (Allows multi-packet burst transmission up to 3 packets per service interval)
+- `bMaxBurst = 0` in the stock SuperSpeed endpoint companion at `0x125de` (one packet per burst). Sony's endpoint record holds the pointer to this companion at offset `+16`. Its byte `+5` is the buffer-multiplexing field.
 
 Downstream pointer at `0x1ce1c + 0x10` links directly to UVC Class-Specific Video Streaming header hierarchy at `0x12625` (`wTotalLength = 61`).
 

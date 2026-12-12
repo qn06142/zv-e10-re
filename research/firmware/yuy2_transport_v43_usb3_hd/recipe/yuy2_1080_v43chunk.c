@@ -70,6 +70,45 @@ static u8 old_tables[4][8];
 /* PAL and NTSC registration records covering High-Speed and SuperSpeed. */
 static const u32 table_offsets[4]={0x1cab8,0x1cdb0,0x1cb30,0x1ce28};
 
+/* Sony gadget-core BOS descriptor ABI (separate capability pointers). */
+struct sony_bos {
+ u16 total_length;
+ u8 capability_count;
+ u8 padding;
+ const void *usb2_extension;
+ const void *superspeed;
+ const void *container_id;
+};
+static const u32 streaming_bos_offsets[]={0x1ccfc+72,0x1ce44+72};
+#define STOCK_STORAGE_BOS (0x1c018+72)
+#define STOCK_SS_CAPABILITY 0x12378
+#define SS_CAPABILITY_WIRE_LENGTH 10
+
+static int bos_ready(void) {
+ const struct sony_bos *storage=(const struct sony_bos*)(cb+STOCK_STORAGE_BOS);
+ if(storage->total_length!=22 || storage->capability_count!=2 ||
+    storage->superspeed!=(const void*)(cb+STOCK_SS_CAPABILITY) ||
+    storage->container_id)
+  return 0;
+ for(unsigned i=0;i<sizeof(streaming_bos_offsets)/sizeof(streaming_bos_offsets[0]);i++){
+  const struct sony_bos *bos=(const struct sony_bos*)(cb+streaming_bos_offsets[i]);
+  if(bos->total_length!=12 || bos->capability_count!=1 ||
+     bos->usb2_extension!=(const void*)(cb+0x12588) || bos->superspeed || bos->container_id)
+   return 0;
+ }
+ return 1;
+}
+
+static void install_bos_capability(void) {
+ const struct sony_bos *storage=(const struct sony_bos*)(cb+STOCK_STORAGE_BOS);
+ for(unsigned i=0;i<sizeof(streaming_bos_offsets)/sizeof(streaming_bos_offsets[0]);i++){
+  struct sony_bos *bos=(struct sony_bos*)(cb+streaming_bos_offsets[i]);
+  bos->superspeed=storage->superspeed;
+  bos->total_length+=SS_CAPABILITY_WIRE_LENGTH;
+  ++bos->capability_count;
+ }
+}
+
 static void log3(const char *event,u32 a,u32 b,u32 c) {
  char s[180];int n=snprintf(s,sizeof(s),"YUY2 %s %08x %08x %08x\n",event,a,b,c);
  int fd=open(LOG,0x441,0644);if(fd>=0){if(n>0 && n<(int)sizeof(s))write(fd,s,n);close(fd);}
@@ -143,10 +182,17 @@ static int prepare_source(void *self) {
  mapping=mmap(0,map_len,3,1,fd,(long)(physical&~4095u));close(fd);
  if(mapping==(void*)-1){mapping=0;cleanup_source();return 24;}
  pixels=(u8*)mapping+delta;
+#ifdef BENCHMARK_BLANK_FRAMES
+ memset(pixels,0,CHUNK_BYTES);
+#endif
  log3("SOURCE_READY",physical,capacity,staging);return 0;
 }
 static int ensure_source(void *self) {
+#ifdef BENCHMARK_BLANK_FRAMES
+ if(output_session_closed)return 41;
+#else
  if(output_session_closed || !vga_resize_reusable())return 41;
+#endif
  char version[32]={0};int kfd=open("/sys/module/usbg_video/version",0);
  if(kfd<0)return 42;int kn=read(kfd,version,sizeof(version));close(kfd);
  if(kn<10 || (kn>10 && version[10]!=10) || memcmp(version,"yc42_chunk",10)){log3("KERNEL_FENCE_REQUIRED",kn,0,0);return 42;}
@@ -301,9 +347,15 @@ static int produce(void *self,void *info) {
  }
  if(host_waits){log3("HOST_RESUMED",host_waits,frames,in_flight);host_waits=0;}
  in_flight=0;
+ static uint32_t bench_seq=0;
  uint32_t sequence=0;
  unsigned chunk=FRAME_BYTES-frame_offset;if(chunk>CHUNK_BYTES)chunk=CHUNK_BYTES;
+#ifdef BENCHMARK_BLANK_FRAMES
+ sequence=bench_seq;
+ int source_error=0;
+#else
  int source_error=vga_resize_copy_chunk(pixels,capacity,&sequence,physical,base,staging,handle,frame_offset,chunk);
+#endif
 
  if(source_error){
   if(raw_errors<0xffffffffu)raw_errors++;
@@ -322,7 +374,13 @@ static int produce(void *self,void *info) {
  /* Conservatively pin even a rejected submission until a completion query. */
  in_flight=1;*ep=0;err=submit_video(ev);if(!err && frame_offset+chunk==FRAME_BYTES)judge(self,info,1);
  if(!err){failures=0;frame_offset+=chunk;
-  if(frame_offset==FRAME_BYTES){if(vga_resize_frame_done(sequence)){request_failure(45);return 4;}frame_offset=0;frame_sequence=0;frames++;if(frames<=3 || frames%30==0){log3("SUBMITTED",frames,FRAME_BYTES,ev.physical);log3("BENCH_USB",frames,frontend_now(),0);}}
+  if(frame_offset==FRAME_BYTES){
+#ifdef BENCHMARK_BLANK_FRAMES
+   bench_seq++;
+#else
+   if(vga_resize_frame_done(sequence)){request_failure(45);return 4;}
+#endif
+   frame_offset=0;frame_sequence=0;frames++;if(frames<=3 || frames%30==0){log3("SUBMITTED",frames,FRAME_BYTES,ev.physical);log3("BENCH_USB",frames,frontend_now(),0);}}
  }
  else{
   unsigned why=(unsigned)*ep;
@@ -397,7 +455,7 @@ static void install(void) {
  original_connect=tramp[0];original_start=tramp[1];original_stop=tramp[2];original_finish=tramp[3];
  /* All affected streaming sites lie on pages 0x7000..0x9000. Protect all
   * before mutation; rollback protection and discard trampolines on failure. */
- if(protect(sb+0x7000,0x3000,7) || protect(cb+0x12064,62,7) || protect(cb+0x1cab0,0x390,3)){
+ if(protect(sb+0x7000,0x3000,7) || protect(cb+0x12064,62,7) || protect(cb+0x1cab0,0x420,3)){
   protect(sb+0x7000,0x3000,5);protect(cb+0x12064,62,5);
   for(unsigned j=0;j<4;j++)munmap((void*)((u32)tramp[j]&~1u),4096);
   log3("PROTECT_FAILED",0,0,0);return;
@@ -406,8 +464,33 @@ static void install(void) {
  u16 no_codec[2]={0x2000,0x4770};memcpy((void*)(sb+0x8e14),no_codec,4);flush(sb+0x8e14,4);
  jump_thumb(sb+0x9618,produce);jump_thumb(cb+0x12064,probe);jump_thumb(cb+0x12098,commit);
  for(unsigned i=0;i<4;i++){u32*t=(u32*)(cb+table_offsets[i]);t[1]=(u32)descriptor[i];t[0]=77;}
+ if(bos_ready()){install_bos_capability();log3("BOS_CAP_INSTALLED",cb,0,0);}
+ else{log3("BOS_SKIPPED",cb,0,0);}
  protect(cb+0x12064,62,5);
 
+ /* Enable USB 3.0 SuperSpeed bursting (bMaxBurst = 15) in companion descriptor */
+#ifdef BENCHMARK_BLANK_FRAMES
+ {
+  int dfd=open("/dev/mem",2);
+  if(dfd>=0){
+   volatile u32 *dp=(volatile u32*)mmap(0,0x10000,3,1,dfd,0xf0200000);
+   if(dp!=(void*)-1){
+    dp[0xc100>>2]=0x0000000f;
+    dp[0xc104>>2]=0x00000f00;
+    __asm__ volatile("dsb sy":::"memory");
+    log3("DWC3_TUNED",dp[0xc100>>2],dp[0xc104>>2],dp[0xc304>>2]);
+    munmap((void*)dp,0x10000);
+   }
+   close(dfd);
+  }
+ }
+#endif
+ if(*(u32*)(cb+0x125de)==0x00000000){
+  protect(cb+0x125de,4,7);
+  *(u8*)(cb+0x125de)=0x0f;
+  protect(cb+0x125de,4,5);
+  log3("SS_MAX_BURST_INSTALLED",cb+0x125de,0x0f,0);
+ }
  /* Force SuperSpeed (5) in CUsbSvc::createGadget speed selection */
  if(*(u16*)(cb+0xcd7c)==0x2303){
   protect(cb+0xcd7c,4,7);

@@ -29,15 +29,23 @@ RUNNER_SRC = Path(__file__).resolve().parent / "senser_bayer_runner.c"
 RUNNER_BIN = REPO / ".local/out/senser_bayer_runner/bayer_test"
 
 BAYER_WIDTH = 1996
-BAYER_HEIGHT = 1122
+BAYER_HEIGHT = 570
 BAYER_STRIDE_PIXELS = 2016
+MODE1_CAPTURE_MODES = ("full", "full-rdcw0", "full-rdcw0-packed", "full-sgc3",
+                       "full-frame-sync", "full-phase-delay")
+IFMT_PROBE_MODES = {
+    "ifmt-compare": "full-ifmt-probe",
+    "ifmt-probe": "full-ifmt-probe",
+    "ifmt-frame": "full-ifmt-frame",
+    "ifmt-iif": "full-ifmt-iif",
+}
 MODE5_GEOMETRY = (BAYER_WIDTH, BAYER_HEIGHT, BAYER_STRIDE_PIXELS)
-MODE37_GEOMETRY = (6048, 360, 6048)
+MODE37_GEOMETRY = (6048, 4024, 6048)
 MODE37_FALLBACK = "MODE5 PIX nonzero=0 -> trying MODE37 ISP0_AIF3"
 
 
-def build_runner() -> bytes:
-    """Compile standalone static Linux ARM ELF binary and verify its ELF headers."""
+def build_runner(*, owned_dma=False) -> bytes:
+    """Build a Linux ARM runner, linking the native DMM client for Mode 1."""
     RUNNER_BIN.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(GCC),
@@ -48,7 +56,6 @@ def build_runner() -> bytes:
         "-Wextra",
         "-nostdlib",
         "-ffreestanding",
-        "-static",
         "-Wl,-e,_start",
         "-Wl,-Ttext=0x00010000",
         "-Wl,--build-id=none",
@@ -56,13 +63,24 @@ def build_runner() -> bytes:
         "-o",
         str(RUNNER_BIN),
     ]
+    if owned_dma:
+        sysroot_lib = REPO / ".local/build_sysroot/lib"
+        cmd[1:1] = ["-DSENSER_DMM", "-mfloat-abi=soft", "-fno-pie"]
+        cmd.extend([
+            str(REPO / "research/firmware/yuy2_transport_v2/arm_linux_start.S"),
+            "-Wl,--dynamic-linker=/lib/ld-linux.so.3,--hash-style=sysv",
+            f"-L{sysroot_lib}", f"-Wl,-rpath-link,{sysroot_lib}",
+            "-l:libc.so.6", "-l:libdl.so.2",
+        ])
+    else:
+        cmd.insert(1, "-static")
     subprocess.run(cmd, check=True)
     with RUNNER_BIN.open("rb") as stream:
         elf = ELFFile(stream)
         assert elf.header["e_type"] == "ET_EXEC", elf.header["e_type"]
         assert elf.header["e_machine"] == "EM_ARM", elf.header["e_machine"]
         segs = [seg["p_type"] for seg in elf.iter_segments()]
-        assert "PT_INTERP" not in segs, segs
+        assert ("PT_INTERP" in segs) == owned_dma, segs
     data = RUNNER_BIN.read_bytes()
     print(f"Built {RUNNER_BIN} ({len(data)} bytes)", flush=True)
     return data
@@ -119,12 +137,14 @@ def save_bayer_preview(raw_bytes: bytes, out_dir: Path, stem: str, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--mode", choices=["rdcw0", "full", "full-sgc3", "still", "check"], default="full")
+    parser.add_argument("--mode", choices=(*MODE1_CAPTURE_MODES, *IFMT_PROBE_MODES,
+                                           "rdcw0", "still", "check", "lease"), default="full")
     args = parser.parse_args()
 
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
-    runner_bytes = build_runner()
+    owned_dma = args.mode in (*MODE1_CAPTURE_MODES, "lease", "still")
+    runner_bytes = build_runner(owned_dma=owned_dma)
 
     log_lines: list[str] = []
     report: dict = {"runner_bytes": len(runner_bytes), "runs": {}, "previews": {}}
@@ -206,12 +226,22 @@ def main():
             _, cmdline_out = run("busybox cat /proc/cmdline", allow_failure=True)
             report["cmdline"] = cmdline_out.strip()
 
-            _, check_out = run("/tmp/bayer_test check")
-            report["runs"]["check"] = check_out
+            if not owned_dma and args.mode not in IFMT_PROBE_MODES:
+                _, check_out = run("/tmp/bayer_test check")
+                report["runs"]["check"] = check_out
+            if owned_dma:
+                run("export LD_LIBRARY_PATH=/usr/lib:/lib")
+                lease_mode = "lease-still" if args.mode == "still" else "lease"
+                code, lease = run(f"/tmp/busybox timeout 12 /tmp/bayer_test {lease_mode}",
+                                  allow_failure=True, timeout=18)
+                report["runs"]["lease"] = lease
+                if code:
+                    raise RuntimeError(f"DMM lease check exited with status {code}")
 
-            if args.mode in ("full", "full-sgc3", "still"):
-                _, full_out = run(f"/tmp/bayer_test {args.mode}", timeout=40)
+            if args.mode in (*MODE1_CAPTURE_MODES, "still"):
+                code, full_out = run(f"/tmp/bayer_test {args.mode}", timeout=40, allow_failure=True)
                 report["runs"]["full"] = full_out
+                report["full_exit_code"] = code
                 if args.mode == "still" or MODE37_FALLBACK in full_out:
                     report["full_capture_mode"] = "0x37"
                     dma = re.search(
@@ -227,25 +257,86 @@ def main():
                     maybe_fetch_raw("/tmp/bayer_m37.raw", "mode37", full_out,
                                     geometry=MODE37_GEOMETRY, green_only=True)
                 else:
-                    report["full_capture_mode"] = "0x05"
-                    maybe_fetch_raw("/tmp/bayer_full.raw", "full", full_out)
+                    report["full_capture_mode"] = "0x01"
+                    ifmt = re.search(
+                        r"(?m)^MODE1 IFMT receive_active_seen=([01]) link_active_seen=([01])",
+                        full_out,
+                    )
+                    if ifmt:
+                        report["mode1_ifmt"] = {
+                            "receive_active_seen": ifmt[1] == "1",
+                            "link_active_seen": ifmt[2] == "1",
+                        }
+                    dma = re.search(
+                        r"(?m)^MODE1 DMA busy=([01]) completed=([01]) "
+                        r"peak=(\d+) fifo_errors=([0-9a-fA-F]{8})", full_out,
+                    )
+                    if dma:
+                        busy, completed, peak, errors = dma.groups()
+                        report["mode1_dma"] = {
+                            "busy_seen": busy == "1",
+                            "idle_after_busy": completed == "1",
+                            "peak_offset": int(peak),
+                            "fifo_errors": int(errors, 16),
+                        }
+                    route = re.findall(r"(?m)^MODE1_ROUTE (\w+) (.+)$", full_out)
+                    if route:
+                        report["mode1_route"] = {
+                            phase: {f"0x{addr}": f"0x{value}" for addr, value in
+                                    re.findall(r"([0-9a-f]{8})=([0-9a-f]{8})", words)}
+                            for phase, words in route
+                        }
+                    if args.mode == "full-rdcw0-packed" and code == 0:
+                        remote = "/tmp/bayer_packed.bin"
+                        line_bytes = BAYER_STRIDE_PIXELS // 16 * 24
+                        expected_bytes = line_bytes * BAYER_HEIGHT
+                        marker = re.search(rf"(?m)^SAVED {re.escape(remote)} bytes=(\d+)\s*$", full_out)
+                        if not marker or int(marker[1]) != expected_bytes:
+                            raise RuntimeError("Packed capture did not report a complete dump")
+                        packed = read_remote(remote)
+                        if len(packed) != expected_bytes or not any(packed):
+                            raise RuntimeError("Packed capture readback was incomplete or all zero")
+                        packed_out = out / Path(remote).name
+                        packed_out.write_bytes(packed)
+                        report["packed_capture"] = {"raw": str(packed_out), "bytes": len(packed),
+                                                    "line_bytes": line_bytes, "height": BAYER_HEIGHT}
+                        print(f"Downloaded {packed_out} ({len(packed)} bytes)", flush=True)
+                        run(f"rm -f {remote}", allow_failure=True)
+                    elif args.mode != "full-rdcw0-packed":
+                        maybe_fetch_raw("/tmp/bayer_full.raw", "full", full_out)
 
                 m_nz = re.search(r"(?m)^PIX nonzero=(\d+)", full_out)
                 report["full_nonzero"] = int(m_nz.group(1)) if m_nz else 0
+                if code:
+                    raise RuntimeError(f"Bayer capture exited with status {code}")
 
-            if args.mode == "rdcw0":
+            if args.mode in ("rdcw0", "ifmt-compare"):
                 try:
-                    run("sc CAMERA_SCN_EE_START_STOP b:1 b:0", timeout=36)
                     preview_started = True
-                    _, rdcw0_out = run("/tmp/bayer_test rdcw0", timeout=30)
-                    report["runs"]["rdcw0"] = rdcw0_out
-                    maybe_fetch_raw("/tmp/bayer_rdcw0.raw", "rdcw0", rdcw0_out)
-                    m_rnz = re.search(r"(?m)^PIX nonzero=(\d+)", rdcw0_out)
-                    report["rdcw0_nonzero"] = int(m_rnz.group(1)) if m_rnz else 0
+                    _, start_output = run("sc CAMERA_SCN_EE_START_STOP b:1 b:0", timeout=36)
+                    if args.mode == "ifmt-compare":
+                        if not re.search(r"(?m)^0x01\s*$", start_output):
+                            raise RuntimeError("Stock preview did not start")
+                        _, report["runs"]["ifmt-stock"] = run("/tmp/bayer_test ifmt-monitor")
+                    else:
+                        _, rdcw0_out = run("/tmp/bayer_test rdcw0", timeout=30)
+                        report["runs"]["rdcw0"] = rdcw0_out
+                        maybe_fetch_raw("/tmp/bayer_rdcw0.raw", "rdcw0", rdcw0_out)
+                        m_rnz = re.search(r"(?m)^PIX nonzero=(\d+)", rdcw0_out)
+                        report["rdcw0_nonzero"] = int(m_rnz.group(1)) if m_rnz else 0
                 finally:
                     if preview_started:
-                        run("sc CAMERA_SCN_EE_START_STOP b:16 b:0", timeout=36, allow_failure=True)
+                        stop_code, stop_output = run("sc CAMERA_SCN_EE_START_STOP b:16 b:0",
+                                                     timeout=36, allow_failure=True)
                         preview_started = False
+                if args.mode == "ifmt-compare" and (stop_code or not re.search(r"(?m)^0x01\s*$", stop_output)):
+                    raise RuntimeError("Stock preview stop was not acknowledged")
+            if args.mode in IFMT_PROBE_MODES:
+                runner_mode = IFMT_PROBE_MODES[args.mode]
+                code, probe_output = run(f"/tmp/bayer_test {runner_mode}", allow_failure=True)
+                report["runs"][args.mode] = probe_output
+                if code:
+                    raise RuntimeError(f"Standalone formatter probe exited with status {code}")
         finally:
             failed = sys.exc_info()[0] is not None
             try:
@@ -257,7 +348,7 @@ def main():
 
     try:
         _preflight()
-        expected_key = "check" if args.mode == "check" else ("rdcw0" if args.mode == "rdcw0" else "full")
+        expected_key = "full" if args.mode in (*MODE1_CAPTURE_MODES, "still") else args.mode
         for _attempt in range(3):
             senserShellCommand(complete=session_worker)
             if expected_key in report["runs"]:

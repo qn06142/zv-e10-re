@@ -5,9 +5,9 @@
 #include <stdint.h>
 #include "cxd90057_hw.h"
 
-/* IMX284 live readout Mode-1 geometry (sensor_mode 5 active crop in DFE) */
+/* IMX284 live readout Mode-1 geometry (sensor_mode 1 / drive 0x15 active crop in DFE: 1996x570) */
 #define IMX284_MODE1_WIDTH         1996U
-#define IMX284_MODE1_HEIGHT        1122U
+#define IMX284_MODE1_HEIGHT        570U
 #define IMX284_MODE1_STRIDE_PIXELS 2016U
 #define IMX284_MODE1_FRAME_BYTES   (IMX284_MODE1_STRIDE_PIXELS * IMX284_MODE1_HEIGHT * 2U)
 
@@ -369,7 +369,7 @@ static int imx284_prepare_mode1(void) {
            IMX284_SEND_REGS(imx284_mode1_regs_1, 2U, 1);
 }
 
-static int imx284_arm_mode1_stream(const struct imx284_mode1_profile *profile) {
+static int imx284_commit_mode1_stream(const struct imx284_mode1_profile *profile, int software_trigger) {
     /* FUN_637abea4 updates the record referenced twice at the head of the list. */
     uint8_t latch = profile->link_mode == IMX284_LINK_MODE_STREAM_LATCH &&
                     profile->stream_latch_setting == IMX284_SETTING_USE_PROFILE
@@ -384,7 +384,7 @@ static int imx284_arm_mode1_stream(const struct imx284_mode1_profile *profile) {
                                sizeof(imx284_mode1_stream_commit[0]); ++i) {
         ops[3U + i] = imx284_mode1_stream_commit[i];
     }
-    return IMX284_SEND_REGS(ops, 0U, 0);
+    return IMX284_SEND_REGS(ops, software_trigger ? 2U : 0U, software_trigger);
 }
 
 static int imx284_wake_sequence(void) {

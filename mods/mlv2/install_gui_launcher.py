@@ -41,6 +41,7 @@ MOD_FILES: list[Path] = [
     REPO_ROOT / ".local/out/zve10-mods/bitrate_boost/BitrateBoost.mod",
     REPO_ROOT / ".local/out/zve10-mods/movie_nr/MovieNR.mod",
     REPO_ROOT / ".local/out/zve10-mods/iso_min_ss/IsoMinSS.mod",
+    REPO_ROOT / ".local/out/zve10-mods/live_af_tap/LiveAfTap.mod",
 ]
 
 

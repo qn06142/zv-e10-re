@@ -284,6 +284,9 @@ static struct {
     uint32_t sgc2;
     uint32_t isp_normal;
     uint32_t isp_alternate;
+    uint32_t sysv_h;
+    uint32_t sysv_v;
+    uint32_t syncseq_interval;
     int valid;
 } bayer_timeout;
 
@@ -367,6 +370,9 @@ static enum os_tick_result bayer_tick(uint32_t keys_pressed, uint16_t *fb) {
         bayer_timeout.sgc2 = *zvrt_reg(0xfc0a1310U);
         bayer_timeout.isp_normal = *zvrt_reg(0xf3120048U);
         bayer_timeout.isp_alternate = *zvrt_reg(0xf312004cU);
+        bayer_timeout.sysv_h = *zvrt_reg(SYSV_COUNTER_H);
+        bayer_timeout.sysv_v = *zvrt_reg(SYSV_COUNTER_V);
+        bayer_timeout.syncseq_interval = *zvrt_reg(SYNCSEQ_COUNTER);
         bayer_timeout.valid = 1;
         bayer_error = bayer_cap.busy_seen ? "ISP0 DMA INCOMPLETE" : "ISP0 DMA NOT OBSERVED";
         bayer_capture_stop(&bayer_cap);
@@ -397,6 +403,12 @@ static enum os_tick_result bayer_tick(uint32_t keys_pressed, uint16_t *fb) {
         fmt_hud_regs(diag, 'W', 'R', bayer_timeout.writer.current, bayer_timeout.writer_error,
                      bayer_cap.seq_timeouts);
         zvrt_draw_text(fb, 12U, 196U, diag, 0x0FFFU, 0x000FU, 2U);
+        fmt_hud_regs(diag, 'S', 'H', bayer_cap.sysv_h_before, bayer_timeout.sysv_h,
+                     bayer_timeout.syncseq_interval);
+        zvrt_draw_text(fb, 12U, 216U, diag, 0x0FFFU, 0x000FU, 2U);
+        fmt_hud_regs(diag, 'S', 'V', bayer_cap.sysv_v_before, bayer_timeout.sysv_v,
+                     bayer_cap.local_trigger_tried);
+        zvrt_draw_text(fb, 12U, 236U, diag, 0x0FFFU, 0x000FU, 2U);
         zvrt_draw_text(fb, 12U, 456U, "DEL:EXIT", 0xFF0FU, 0x000FU, 2U);
         return OS_TICK_DRAW;
     }

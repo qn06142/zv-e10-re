@@ -4,15 +4,16 @@
 
 - Sony's factory still command produced a real 6048 × 4024 Bayer frame with 16-bit little-endian samples. The measured path writes through ISP0 AIF3, reads through ISP1 AIF6, then publishes a retained DMM extent.
 - ZVOS boots and reaches BayerRAW on hardware. Its first full still-readout attempt timed out, and LCD corruption obscured the other diagnostics. The next build preserves the receiver and DMA state before cleanup and was accepted by the RAM loader. A working standalone sensor readout remains unverified.
+- PR #160's SYSV model gives a candidate source for the primary sync edge required by `DrvSGC0` mode 1. A ZV-E10 stock startup trace saw SYSV counters moving before SGC0 activated and SLVS-EC locked. The two-bit field at `0xf3402100[5:4]` read zero throughout that successful run. The standalone cold timing route remains open. [SYSV topology and captured values](../../../docs/hardware/SENSOR_PIPELINE.md#210-upstream-sysv-and-dfe-interrupt-routing)
 - See [factory RAW publication](#factory-raw-publication-on-the-final-capture-work-release), [SGC0 and IRQ replay](#4-offline-follow-up-on-sgc0-and-the-shared-isp-completion), and [timeout snapshot](#7-timeout-snapshot).
 
 ## 1. Early RdcW0 investigation (22 November 2026)
 
 - **The standalone probe had no nonzero Bayer pixels at this checkpoint (`PIX nonzero=0`).**
 - **USB Senser `/dev/mem` rapid-test harness is working** ([senser_bayer_runner.c](senser_bayer_runner.c) + [test_bayer_senser.py](test_bayer_senser.py)), allowing hardware tests without reflashing `rtos.bin` or rebooting into ZVOS on every iteration.
-- **Physical DMA destination `0x25200000..0x25700000` (5 MiB) is proven safe:**
-  - `/proc/cmdline` reports `mem=1G@0 ... memrsv=680M@0x15800000:uc`.
-  - `senser-bayer-test-02` through `test-23` repeatedly verified `CHECK_NZ=0 CHECK_CHANGED=0 CHECK_PTR=0` across `0x25200000..0x25700000`.
+- Earlier runs used `0x25200000` as the DMA destination inside the stock reserved memory.
+  Sampled words read zero in those runs. Later checks found existing data there,
+  including after a power cycle with SGC0 idle. Senser needs a destination with an explicit allocation.
 - **Two distinct breakthroughs were achieved on live ZV-E10 hardware:**
   1. **Bare-metal IMX284 sequencer + continuous `SGC0..3` clocks + SLVS-EC PHY release** reached `I=7 T=0` (all 7 serial bursts completed) and sustained `0x00010001` across all four SGCs (`test-06`..`test-14`).
   2. **Root cause of completely dead `RdcW0` (`W0=00000000 C=00000000`) was found and verified live (`test-20-rdcw0`, `test-23-rdcw0`):** missing DFE internal crossbar routing (`0xfc0a0154 = 0x40000000`, `0xfc0a0180 = 0x00010000`, `0xfc0a8700 = 0x00000100` from resource `0x2f`). Adding those writes made `RdcW0` clear start bit 0 (`3 -> 2`), go active/busy (`0xfc0a9204 = 0x80000000`), and latch the target DMA address (`0xfc0a9210 = 0x25200000`).
@@ -860,3 +861,253 @@ check passed. The diagnostic candidate at
 and accepted `GO` on the camera. The staging log is
 `.local/out/try-bayer-timeout-diag-01/stage.json`. Hardware
 register values from the new screen have yet to be observed.
+
+### 8. ZVOS primary-sync trial
+
+The mode-`0x37` BayerRAW candidate requests primary sync after the frame-synchronous P2S upload is queued and ISP0 is armed. If the request stays inactive for 200 ms and the sequencer, SLVS-EC and writer show no progress, the runtime tries the native internal trigger once per BayerRAW session. It keeps the queued P2S upload and existing still geometry. SYSV is sampled only.
+
+The timeout screen adds `SH` (horizontal counter before and at timeout, then SyncSeq interval) and `SV` (vertical counter before and at timeout, then the internal-trigger attempt flag). This tests the ZVOS still path after the Linux handoff. The mode and power setup differ from the Senser Mode-1 experiment.
+
+The RAM image is `.local/out/zvos-bayer-primary-sync/rtos.bin`. Hardware behavior awaits a run of this candidate.
+
+
+### 9. Mode-1 RdcW0 command and status registers
+
+The earlier internal-trigger trial completed seven sensor SPI bursts and
+locked SLVS-EC port 0. RdcW0 cleared its arm bit and reported busy, while
+its cursor stayed at the destination. No Bayer transfer was observed.
+
+The ZV-E10 firmware emits reset commands through AIF top `+0x00` at
+`0x63d2615c`. The AIF diagnostic at `0x637a3b50` reads top `+0x04`
+bits 2 and 1 as `Err` and `Dly` for this channel, respectively.
+The Mode-1 writer now leaves the top status word alone and uses the
+channel control and request fields from `0x63d263b0` and
+`0x637a3ad0`.
+
+The native channel FIFO error check at `0x63d26286` reads channel
+`+0x08[4:0]`. All five bits were clear in the stalled run. The observed
+bit 16 still needs a definition. Native stop can return while the
+writer remains busy. Confirm a cursor advance and normal completion
+before treating the destination as a Bayer frame.
+
+When stock capture was still active, the read-only preflight found
+nonzero data at the proposed physical destination. The test exited
+before modifying the destination or imaging registers. A RAM region
+that read zero on earlier boots does not establish ownership.
+
+
+### 10. Mode-1 DMA with an owned DMM extent
+
+The on-camera DMM inventory placed the old fixed destination inside Sony
+extent 0x13. The Senser runner now calls the native DmmCh allocator and
+validates the reply, including the private queue, handle, extent count,
+alignment and capacity. The lease-only test allocated and freed type
+0x94c69, a single 0x753000-byte extent at 0x3e000000.
+
+The full run acquired a fresh handle at the same physical address. SGC0
+ran, seven SPI bursts completed, and SLVS-EC port 0 locked. RdcW0 armed
+and latched 0x3e000000. Its cursor never advanced in the bounded poll
+window, its five FIFO error bits stayed clear, and stop did not establish
+idle. The runner retained the extent and skipped RAW readback. The receive
+formatter's status at 0xfc0a1210 was zero in the sampled window, while
+the link formatter reported bit 16 set at 0xfc0a1310.
+
+The lease-only and full logs are in `.local/out/bayer-dma-hold/log.txt`.
+No standalone Bayer frame was verified.
+
+### 11. Mode-1 Ofmt/Mwrap to ISP0 comparison
+
+The four `bayer-test-mwrap-isp0*` runs reached the receive formatter,
+but ISP0 AIF3 never reported busy or advanced the DMA cursor. In the last
+run SGC0 advanced, all seven sensor SPI bursts completed, and SLVS-EC
+locked. The receive formatter became active before the link formatter
+latched `bof`. An earlier `bayer-test-0x2f-psave2` run did see writer busy
+with the direct RAW route, but also had zero DMA progress. Treat these
+as different failure signatures for the two routes.
+
+The `full` runner now records Mwrap counters, the IIF enables and requests,
+both MIF configurations, and ISP0 writer state before arm, on the first
+observed receive activity, and at the end of polling. `report.json`
+stores the snapshots as `mode1_route`, keyed by phase and register address.
+
+The archived `bayer-ifmt-iif-compare-01` already has a paired preview
+comparison. Stock advanced four frames, Mwrap `tcnt0` moved, and `bof`
+stayed clear. The older standalone probe advanced one frame with no Mwrap
+movement and latched `bof`. `bayer-ifmt-iif-enable-01` reproduced the stall
+with all 15 IIF words matching stock. The newer `bayer-test-mwrap-isp0-4`
+logged the bridge gates at `0x11` before arm but did not record the Mwrap
+port enable or counters at first receive. The stock `normal-shutter-isp-01`
+snapshot labelled `writer_busy` caught FOPD W0/W2 with ISP0 AIF3 idle; it
+does not supply the successful ISP0 handoff state. The verified RAW file
+in `factory-bayer-fresh-08` remains the stock pixel reference.
+
+Rizin `pdg` distinguishes the Mwrap force method `0x637a2598`, which
+writes both local control words, from the regular start `0x637a24d4`,
+which selects the local control by sub-ID. The `0xfc0a7004` probe can
+show the actual state at first receive, but the force method alone
+does not justify enabling both on the Mode-1 route.
+
+The same decompilation exposed an IIF startup mismatch. Native start
+`0x637767c0` enables SGC2 and SGC3 through `0x63d0f33c` and
+`0x63d0f442` (`0xf3120300` and `0xf3120400`). Native stop setup
+`0x6377684c` issues the requests at `0xf3120310` and `0xf3120410`.
+The standalone full path now enables SGC2/3 before arming ISP0 and
+leaves the stop-request words alone during formatter start and cleanup.
+The receive-only comparison retains its opt-in IIF enable. This fixes
+the observed startup mismatch. It does not establish DMA progress.
+
+`bayer-mode1-iif-native-start-01` verified the corrected start on the
+camera. SGC2/3 enables read one and both stop requests stayed zero.
+SGC0 ran, all seven SPI bursts completed, and SLVS-EC locked. The receive
+frame count advanced once (`0x15` to `0x16`), Mwrap `tcnt0` advanced
+from zero to `0x45f26`, and `bof` was never observed. Mwrap `+0x04`
+stayed zero throughout, so it was not required for that counter to move.
+ISP0 AIF3 stayed armed (`control=3`) with busy clear and cursor zero;
+neither sampled MIF configuration changed. No Bayer frame was produced.
+The runner reported `CLEANED_IDLE` and freed the owned DMM extent.
+
+### 12. Direct RdcW0 with the corrected IIF startup
+
+The Mwrap output routes to a MIPI transmitter. An ISP0 memory writer
+armed on the CPU side is insufficient to establish an input route from
+that output. `full-rdcw0` instead selects the native `0x2f` crossbar
+route from Ifmt to RdcW0, keeps the corrected IIF startup, and uses the
+same owned DMM extent and completion checks.
+
+`bayer-mode1-direct-rdcw0-native-iif-01` advanced from receive frame
+`0x16` to `0x17`. RdcW0 went busy and latched the owned address, but
+`bof` followed 10 timer ticks later. The cursor stayed at the initial
+address, and RdcW0 error bit 16 latched again with the five FIFO error
+bits clear. Stop did not establish idle, so the runner skipped readback
+and retained the extent. Power-cycle before further camera tests.
+
+### 13. Native encoding and Mode-1 link timing
+
+The direct writer's DMA descriptor used two bytes per sample while its
+formatter was in the mode selected for encodings 2 and 7. The native
+encoding-0 setup uses both bypass enables and clears the low two bits of
+`0xfc0a8014`. The runner now follows that setup and omits a transfer-count
+write absent from the native encoding-0 sequence.
+
+`bayer-mode1-direct-rdcw0-encoding0-01` confirmed the formatter register
+change on a fresh boot. The cursor still stayed at the initial address,
+`bof` again followed busy by 10 timer ticks, and stop still left the
+writer pending. The run retained the DMM extent.
+
+Replay of the original Mode-1 sensor parameter builder and DFE resource
+`0x2f` (`drive 0x15`) with the runner's `2016/1996/1122` destination
+fixture then exposed a separate timing mismatch: the final native
+`0xfc0a13d0` write is `0x06720000`. The runner had overridden it with
+`0x08c00000` from the Mode-5 RAW script. Native Mode-1 also confirms the
+two inactive windows and the same four DMA geometry words. The direct
+path now keeps the Mode-1 timing. Live verification requires a fresh
+boot after the pending writer from the encoding-0 trial.
+
+`bayer-mode1-direct-rdcw0-native-timing-01` ran the combined correction
+after reconnect. Receive advanced once (`0xca` to `0xcb`), and RdcW0
+went busy, but the DMA cursor stayed at the buffer base. `bof` still
+latched, the runner could not establish writer idle, and no Bayer data
+was saved. The DMM extent was retained again. Matching the native
+formatter encoding and Mode-1 link timing was insufficient to start
+the first DMA transfer.
+
+### 14. Packed RdcW0 candidate
+
+Native formatter replay shows that encoding 0 disables all three
+RdcW0 formatter sub-blocks, whereas encoding 3 selects
+`0xfc0a8900`, enables the `0x100` route, and programs a block geometry.
+The `full-rdcw0-packed` trial uses that path with a 2016 × 1122 test
+rectangle. The width describes 126 complete 16-pixel blocks on both
+sides of the DMA. Replaying native setup with this fixture gives
+`0xfc0a8910 = 0x007d0461`, 3024 bytes per line, zero line gap, and
+3,392,928 bytes per frame at the validated DMM address.
+
+The runner requires advancement through the declared span, observed
+completion, writer idle, and nonzero data before dumping the packed
+bytes. The host checks the exact length and saves the bytes without
+interpreting their pixel packing. The test rectangle is a fixture;
+the physical RdcW0 input geometry and packing are still unverified.
+
+The ARM runner builds. Senser and Windows USB enumeration both saw no
+camera when Linux reboot was requested, so the command could not be
+sent and the packed trial has not run on hardware.
+
+`bayer-mode1-direct-rdcw0-packed-01` subsequently ran on a fresh boot.
+The camera read back formatter mode 3, block word `0x007d0461`, and
+3024 bytes per line. Receive advanced one frame (`0xce` to `0xcf`).
+RdcW0 went busy and latched the destination, but wrote zero bytes.
+`bof` followed busy by 19 timer ticks. Stop left the writer pending
+and the buffer was retained. Senser could no longer see the camera
+for Linux reboot after the run.
+
+`pdg` of native `CamAif` stop at `0x63d23408` shows it disables the
+formatter through `0x63d252a2` before requesting AIF stop. The runner
+now follows that order for either direct mode. This cleanup change
+does not address the observed zero-byte transfer. The fresh-boot run
+`bayer-mode1-direct-rdcw0-packed-native-stop-01` verified the changed
+cleanup order was insufficient: RdcW0 started, transferred zero bytes,
+and remained busy after stop. The DMM extent was retained again.
+
+### 15. Standalone ISP0 still candidate
+
+The Senser `still` entry now uses the same full frame descriptor as the
+verified Sony still capture: 6048 × 4024 Bayer16, 12,096 bytes per row,
+no row gap. The host probes DMM unit `0x347` first, and the capture
+requires its own single extent large enough for all 48,674,304 bytes.
+The earlier entry addressed a fixed physical strip. The new entry keeps
+the owned extent if ISP0 does not stop.
+
+The runner defers the SGC0 request until the frame-synchronous sensor
+upload is queued, ISP0 AIF3 is armed, and the DFE start table has run.
+A dump requires observed ISP0 progress, a busy-to-idle transition,
+the expected destination, no writer error, and an overwritten marker
+at the end of the frame. The sensor input route and actual DMA
+completion still require a camera run.
+
+`bayer-mode37-isp0-owned-full-01` allocated type `0x347` at
+`0x0b000000` with a 48 MiB span. The primary SGC0 request stayed
+latched at `0x00000001`, there was no SLVS-EC activity, and ISP0
+never went busy. Cleanup returned idle and freed the extent.
+
+After a Linux reboot, `bayer-mode37-isp0-owned-full-local-trigger-01`
+tried the guarded ZVOS internal SGC0 fallback. SGC0 reached
+`0x00010001`, receive SGC reached `0x00010000`, and the port-0
+receiver reported activity. Link SGC and output SGC still showed
+only pending requests (`0x00000001`), the sampled sequencer IRQ
+stayed zero, and ISP0 never became busy. The runner reported idle
+and freed the extent. No RAW data was saved in either run.
+
+`bayer-mode37-isp0-software-commit-01` tested a second fallback after
+Linux reboot. If the internal trigger starts SGC0 and the frame
+counter advances without a sequencer completion, the runner fires the
+already queued burst once at the programmed phase. The camera reported
+`frame_edge=1 software=1 ack=1`, confirming the sequencer executed the
+burst. Link/Output SGC still showed only pending requests, and ISP0
+never went busy. The owned extent was freed. The sequencer completion
+does not validate the exposure descriptor or the data reaching ISP0.
+
+#### SetImgRd byte comparison
+
+Rizin `pdg` and replay of the same ZV-E10 image show that the three
+generated still uploads match the standalone header byte for byte only
+when the replay skips `SetImgRd` (`0x637aca24`). Calling it even with
+a zero descriptor changes four zero bytes in the 251-byte upload to
+`7d 0f 7d 0f`, in the write beginning at sensor register `0x001d`.
+This was a replay fixture, not a measured exposure value.
+
+Changing descriptor halfword `+0x02` changes those two copies of the
+exposure word. Changing byte `+0x06` from zero to one sets bit 1 of
+the value sent to sensor register `0x099c` in both the 45-byte and
+124-byte uploads. `pdg` at `0x637ac734` shows the sensor profile can
+override this bit. Setting byte `+0x0a` to `2` selects a different
+provider branch and changes nine bytes in the first upload in the
+isolated fixture. Varying halfwords `+0x04` and `+0x08` did not change
+any upload in these cases. None of the tested values changed the three
+`0x0832` writes at the head of the final upload.
+
+Use the shot-specific bytes from exposure state `0x6448139c + 0x184`
+or the corresponding still capture context (`+0x750`) to reproduce a
+known stock shot. Acknowledgment of the final P2S upload shows the SPI
+sequencer ran. It does not establish that the earlier exposure setup
+was valid. No real shot descriptor was available in the archived
+capture, so no fixture value was added to the hardware runner.

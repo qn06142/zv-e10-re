@@ -34,6 +34,8 @@ def load(u,p,base,imports=None):
    for r in rs.iter_relocations():
     at=base+r['r_offset'];t=r['r_info_type']
     if t==23:put(u,at,word(u,at)+base)
+    elif t==2 and (symbol:=st.get_symbol(r['r_info_sym']))['st_shndx']!='SHN_UNDEF':
+     put(u,at,word(u,at)+base+symbol['st_value'])
     elif imports is not None and t in [21,22]:
      name=st.get_symbol(r['r_info_sym']).name
      put(u,at,imports(name))

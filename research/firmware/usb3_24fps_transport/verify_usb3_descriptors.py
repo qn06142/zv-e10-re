@@ -60,16 +60,21 @@ def verify_usb_cmn_superspeed_tables(results: dict):
         # 2. Check streaming_ntsc_interface_desc Set 3 (SuperSpeed) at 0x1cca0
         set3_data = read_vaddr(0x1cca0, 32)
         set3_words = struct.unpack("<8I", set3_data)
-        # Entry 1 at 0x1ce1c contains pointer to endpoint descriptor
-        ep_desc_ptr = set3_words[3]  # 0x1cce8
+        # Interface 1 points to its alternate-setting table, whose +4
+        # pointer selects Sony's endpoint record for alternate setting 0.
+        alternate_table = set3_words[3]
+        ep_desc_ptr, = struct.unpack("<I", read_vaddr(alternate_table + 4, 4))
 
         # 3. SuperSpeed Endpoint Descriptor at 0x1cce8
-        ep_data = read_vaddr(0x1cce8, 16)
+        ep_data = read_vaddr(ep_desc_ptr, 20)
         bEndpointAddress = ep_data[0]
         bmAttributes = ep_data[1]
         wMaxPacketSize = struct.unpack("<H", ep_data[2:4])[0]
-        bInterval = ep_data[4]
-        bMaxBurst = ep_data[5]
+        # Byte 5 belongs to Sony's buffering metadata. The actual USB 3
+        # companion's bMaxBurst is at byte 0 of the record pointed to by +16.
+        companion_ptr, = struct.unpack_from("<I", ep_data, 16)
+        companion = read_vaddr(companion_ptr, 4)
+        bMaxBurst = companion[0]
 
         # 4. Downstream VS hierarchy at 0x12625
         vs_hdr_data = read_vaddr(0x12625, 14)
@@ -81,7 +86,8 @@ def verify_usb_cmn_superspeed_tables(results: dict):
         dwDefInterval = struct.unpack("<I", frame_data[21:25])[0]
 
         speed_ok = (speed_vals == (3, 1, 2))
-        ep_ok = (bEndpointAddress == 0x81 and bmAttributes == 0x02 and wMaxPacketSize == 1024)
+        ep_ok = (bEndpointAddress == 0x81 and bmAttributes == 0x02 and wMaxPacketSize == 1024
+                 and companion == bytes(4))
         vs_ok = (wTotalLen == 61 and f_len == 30 and f_subtype == 0x07)
 
         results["libInfraUsbCmn_superspeed"] = {
@@ -92,6 +98,7 @@ def verify_usb_cmn_superspeed_tables(results: dict):
             "ep_address": hex(bEndpointAddress),
             "ep_attributes": hex(bmAttributes),
             "ep_wMaxPacketSize": wMaxPacketSize,
+            "ep_companion_vaddr": hex(companion_ptr),
             "ep_bMaxBurst": bMaxBurst,
             "vs_hierarchy_vaddr": "0x12625",
             "vs_wTotalLength": wTotalLen,

@@ -13,6 +13,7 @@ Use [platform.json](data/platform.json) for exact source definitions, expression
 | Clock banks & CRG dividers | 0xf2a00000, 0xf2a10000, 0xf2a20000, 0xf2900000, 0xf2a30000 (CRG +0x1000*(idx+1)) | GPL CLK0–CLK4 definitions and udif/clock.c CRG11 domains. Bank number is not ascending address order. |
 | Board watchdog & ADC | 0xf2402000 / 0xf2406000 + 0x1000*ch | GPL platform.h, regs-timer.h, wdt.c and regs-adc.h. |
 | DDRC A/B & AVBCKG/BAM | 0xf0104000, 0xf0105000 / 0xf2800000, 0xf2801000 | GPL platform.h, regs-ddrc.h, regs-avbckg.h and regs-bam.h. |
+| SUGI control bank / SYSV timing | `0xf3400000` / `0xf3402000` | ZV-E10 firmware accesses and cold/warm snapshots. The primary vertical timing route into the DFE is an emulator-backed hypothesis. [Sensor timing evidence](SENSOR_PIPELINE.md#210-upstream-sysv-and-dfe-interrupt-routing) |
 | SRAMC / Sync SRAMC | 0xf9003000 / 0xf9004000 (CS windows 0xfa000000, 0xfc000000) | GPL platform.h, regs-sramc.h and regs-syncsramc.h. |
 | GIC CPU / distributor | 0xf8000100 / 0xf8001000 | GPL platform.h. |
 | SCU / PL310 | 0xf8000000 / 0xf8002000 | GPL platform.h and pl310.h (AUX_VAL stays conditional on CONFIG_EXCLUSIVE_CACHE). Cache visibility and DMA coherency still require per-path analysis. |

@@ -5,6 +5,7 @@
 #include "zvrt_runtime.h"
 #include "bayer_sensor_tables.h"
 #include "bayer_probe.h"
+#include "cxd90057_hw.h"
 
 #define BAYER_SEQ_PORT      0xfc088300U
 #define BAYER_SEQ_RUN       0xfc088e00U
@@ -16,6 +17,7 @@
 #define BAYER_STILL_LINE_BYTES (BAYER_STILL_WIDTH * 2U)
 #define BAYER_STILL_BYTES      (BAYER_STILL_LINE_BYTES * BAYER_STILL_HEIGHT)
 #define BAYER_STILL_TIMEOUT    2000000U /* 1 second at 2 MHz */
+#define BAYER_SGC0_SYNC_WAIT    400000U /* 200 ms at 2 MHz */
 #define BAYER_AIF_START        1U
 #define BAYER_AIF_MODE         2U
 #define BAYER_AIF_STOP         (1U << 30)
@@ -33,6 +35,10 @@ struct bayer_capture_state {
     uint32_t busy_seen;
     uint32_t armed;
     uint32_t owns_pipeline;
+    uint32_t seq_before_frame;
+    uint32_t local_trigger_tried;
+    uint32_t sysv_h_before;
+    uint32_t sysv_v_before;
 };
 
 static inline void bayer_seq_configure(uint32_t config0, uint32_t config1) {
@@ -210,6 +216,16 @@ static inline void bayer_write_reg_ops(const struct bayer_reg_op *ops, uint32_t 
 
 #define BAYER_WRITE_TABLE(tbl) bayer_write_reg_ops((tbl), (uint32_t)(sizeof(tbl) / sizeof((tbl)[0])))
 
+static inline void bayer_prepare_still_clock(void) {
+    for (uint32_t i = 0U; i < sizeof(dfe_still_clock_writes) / sizeof(dfe_still_clock_writes[0]); ++i) {
+        const struct bayer_reg_op *op = &dfe_still_clock_writes[i];
+        if (op->addr != DFE_DRVSGC0_START_STAT) {
+            *zvrt_reg(op->addr) = op->value;
+        }
+    }
+    zvrt_dsb();
+}
+
 static inline int bayer_capture_rearm(struct bayer_capture_state *st) {
     volatile uint32_t *writer = zvrt_reg(BAYER_ISP0_WRITE);
     if (st->armed || (writer[0] & BAYER_AIF_START) ||
@@ -221,6 +237,9 @@ static inline int bayer_capture_rearm(struct bayer_capture_state *st) {
     bayer_run_seq_burst(st, imx284_still_upload_0, sizeof(imx284_still_upload_0), 2U, 1);
     bayer_run_seq_burst(st, imx284_still_upload_1, sizeof(imx284_still_upload_1), 2U, 1);
     /* Mode 0 queues the frame-synchronous burst for the upcoming DFE start. */
+    st->seq_before_frame = st->seq_irqs;
+    st->sysv_h_before = *zvrt_reg(SYSV_COUNTER_H);
+    st->sysv_v_before = *zvrt_reg(SYSV_COUNTER_V);
     bayer_run_seq_burst(st, imx284_still_upload_2, sizeof(imx284_still_upload_2), 0U, 0);
 
     writer[0] = BAYER_AIF_MODE;
@@ -244,6 +263,10 @@ static inline int bayer_capture_rearm(struct bayer_capture_state *st) {
     zvrt_dsb();
 
     BAYER_WRITE_TABLE(dfe_still_start_writes);
+    if (!(*zvrt_reg(DFE_DRVSGC0_START_STAT) & (BIT(16) | BIT(0)))) {
+        *zvrt_reg(DFE_DRVSGC0_START_STAT) = BIT(0);
+        zvrt_dsb();
+    }
     return 0;
 }
 
@@ -254,7 +277,9 @@ static inline int bayer_capture_start(struct bayer_capture_state *st) {
     st->seq_timeouts = 0U;
     st->armed = 0U;
     st->owns_pipeline = 0U;
-    if ((writer[0] & BAYER_AIF_START) ||
+    st->local_trigger_tried = 0U;
+    if ((*zvrt_reg(DFE_DRVSGC0_START_STAT) & (BIT(16) | BIT(0))) ||
+        (writer[0] & BAYER_AIF_START) ||
         (writer[1] & (BAYER_WRITER_BUSY | BAYER_AIF_STOP))) {
         return -1;
     }
@@ -280,7 +305,7 @@ static inline int bayer_capture_start(struct bayer_capture_state *st) {
     BAYER_WRITE_TABLE(dfe_mode5_pll_phy_writes);
     zvrt_delay_ticks(2000U);
 
-    BAYER_WRITE_TABLE(dfe_still_clock_writes);
+    bayer_prepare_still_clock();
     BAYER_WRITE_TABLE(dfe_still_setup_writes);
 
     BAYER_WRITE_TABLE(imx284_wake_pre_writes);
@@ -311,6 +336,21 @@ static inline int bayer_capture_complete(struct bayer_capture_state *st) {
     uint32_t offset = cursor - ZVRT_STILL_RAW_PA;
     if ((status & BAYER_WRITER_BUSY) && offset < BAYER_STILL_BYTES && offset > st->max_offset) {
         st->max_offset = offset;
+    }
+    /* A cold primary-sync request can stay latched without starting the clock.
+     * Try the firmware's internal trigger once before any capture progress. */
+    if (!st->local_trigger_tried && !st->busy_seen && (writer[0] & BAYER_AIF_START) &&
+        !(status & BAYER_AIF_STOP) && !(writer[2] & BAYER_AIF_ERROR_MASK) &&
+        zvrt_timer_ticks() - st->armed_at >= BAYER_SGC0_SYNC_WAIT &&
+        st->seq_irqs == st->seq_before_frame && !(*zvrt_reg(BAYER_SEQ_IRQ + 4U) & 1U) &&
+        (*zvrt_reg(SLVSEC_PORT_LOCK(0U)) & SLVSEC_PORT_LANE_MASK) != SLVSEC_PORT_LANE_MASK &&
+        (*zvrt_reg(DFE_DRVSGC0_START_STAT) & (BIT(16) | BIT(0))) == BIT(0)) {
+        st->local_trigger_tried = 1U;
+        *zvrt_reg(DFE_DRVSGC0_START_STAT) = 0U;
+        *zvrt_reg(DFE_DRVSGC0_INT_TRIG) |= BIT(0);
+        zvrt_dsb();
+        *zvrt_reg(DFE_DRVSGC0_START_STAT) = BIT(0);
+        zvrt_dsb();
     }
     /* The stock cursor resets to zero on completion. Require a substantial
      * in-flight transfer before accepting the observed busy-to-idle edge. */
@@ -348,6 +388,9 @@ static inline int bayer_capture_stop(struct bayer_capture_state *st) {
     if (writer[1] & BAYER_WRITER_BUSY) {
         return -1;
     }
+    *zvrt_reg(DFE_DRVSGC0_START_STAT) = 0U;
+    *zvrt_reg(DFE_DRVSGC0_INT_TRIG) &= ~BIT(0);
+    zvrt_dsb();
     st->owns_pipeline = 0U;
     st->armed = 0U;
     return 0;

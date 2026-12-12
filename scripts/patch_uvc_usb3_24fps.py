@@ -113,6 +113,10 @@ def apply_patch(profile_name: str, stock_dir: Path, out_dir: Path) -> Tuple[bool
     assert len(desc_bytes) == 30, f"Descriptor length {len(desc_bytes)} != 30"
     cmn_data[0x1263E:0x1263E + 30] = desc_bytes
 
+    # 1b. Enable USB 3.0 SuperSpeed bursting (bMaxBurst = 15) in companion descriptor at 0x125DE
+    if cmn_data[0x125DE:0x125E2] == b"\x00\x00\x00\x00":
+        cmn_data[0x125DE] = 0x0F
+
     # 2. Patch VideoEsManager Width instruction in libInfraStreamingUsb.so at offset 0x908A
     # mov.w r2, #width
     if profile.width == 1920:

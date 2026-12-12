@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include <stdint.h>
 #include "bayer_sensor_tables.h"
+#include "cxd90057_hw.h"
 
 #define BAYER_DST_PA       0x25200000U
 #define BAYER_DST_MAP_SIZE 0x00500000U
 #define BAYER_M37_WIDTH    6048U
-#define BAYER_M37_HEIGHT   360U
+#define BAYER_M37_HEIGHT   4024U
 #define BAYER_M37_BYTES    (BAYER_M37_WIDTH * BAYER_M37_HEIGHT * 2U)
-
-_Static_assert(BAYER_M37_BYTES <= BAYER_DST_MAP_SIZE, "still strip does not fit the DMA mapping");
+#define BAYER_M37_TAIL     0x51a4b83eU
 
 #define SEQ_PORT           0xfc088300U
 #define SEQ_RUN            0xfc088e00U
@@ -18,11 +18,13 @@ _Static_assert(BAYER_M37_BYTES <= BAYER_DST_MAP_SIZE, "still strip does not fit 
 #define TIMER_READ_PA      0xf240310cU
 #define BAYER_PSAVE_DDRC_B 0xf0105000U
 #define PMU_BASE_PA        0xf290e000U
+#define SYSTEM_DELAY_CACHE_PA 0x045d1888U /* av-cam SystemDelay.cpp, VA 0x645d1888 */
 
 #define SYS_exit           1U
 #define SYS_write          4U
 #define SYS_open           5U
 #define SYS_close          6U
+#define SYS_munmap         91U
 #define SYS_nanosleep      162U
 #define SYS_mmap2          192U
 #define LINUX_EINTR        4
@@ -44,6 +46,8 @@ struct mmio_region {
 };
 
 static struct mmio_region regions[12];
+static uint32_t mode1_dma_pa;
+static int mode1_writer_may_be_active;
 static uint32_t seq_irqs = 0U;
 static uint32_t seq_timeouts = 0U;
 
@@ -202,7 +206,7 @@ static void delay_us(uint32_t us) {
     (void)sleep_us(us);
 }
 
-static void init_regions(int32_t fd) {
+static void init_regions(int32_t fd, int use_legacy_destination) {
     static const uint32_t cfg[12][2] = {
         { 0xf2403000U, 0x00001000U },
         { 0xf2900000U, 0x00040000U },
@@ -218,6 +222,9 @@ static void init_regions(int32_t fd) {
         { 0xf3100000U, 0x00001000U },
     };
     for (uint32_t i = 0U; i < 12U; ++i) {
+        if (i == 5U && !use_legacy_destination) {
+            continue;
+        }
         uint32_t pa = cfg[i][0];
         uint32_t sz = cfg[i][1];
         int32_t va = sys_call6(SYS_mmap2, 0U, sz, PROT_RW, MAP_SHARED, (uint32_t)fd, pa >> 12);
@@ -232,6 +239,179 @@ static void init_regions(int32_t fd) {
         regions[i].va = (volatile uint8_t *)(uintptr_t)(uint32_t)va;
     }
 }
+
+#ifdef SENSER_DMM
+extern void *dlopen(const char *name, int flags);
+extern void *dlsym(void *library, const char *name);
+extern int dlclose(void *library);
+extern char *dlerror(void);
+
+/* DmmCh returns the handle and first extent in a 24-byte completion. */
+struct dmm_completion {
+    uint16_t command;
+    int16_t status;
+    uint16_t handle;
+    uint16_t queue;
+    uint16_t extent_count;
+    uint16_t reserved;
+    uint32_t type;
+    uint32_t address;
+    uint32_t size;
+};
+_Static_assert(sizeof(struct dmm_completion) == 24U, "DMM completion ABI");
+
+static struct {
+    uint32_t vtable;
+    uint32_t reply_queue;
+    uint32_t channel_storage[62];
+} dmm_channel __attribute__((aligned(8)));
+static void *dmm_library;
+static uint16_t dmm_handle;
+static uint32_t dmm_map_base;
+static uint32_t dmm_map_size;
+static void (*dmm_destruct)(void *);
+static int (*dmm_free)(void *, struct dmm_completion *, uint16_t, uint16_t);
+
+/* DmmConfig rules for single extents that hold the entire Mode-1 frame.
+ * Try each configured type only after a definitive no-allocation reply. */
+static const uint32_t bayer_dmm_types[] = {0x2b0U, 0x94c69U, 0x2f4U};
+
+static int open_capture_destination(int map_buffer, int still) {
+    static const uint32_t still_dmm_type[] = {0x347U};
+    const uint32_t *types = still ? still_dmm_type : bayer_dmm_types;
+    uint32_t type_count = still ? 1U : sizeof(bayer_dmm_types) / sizeof(bayer_dmm_types[0]);
+    uint32_t bytes = still ? BAYER_M37_BYTES : BAYER_LIVE_FRAME_BYTES;
+    dmm_library = dlopen("/usr/lib/libBizFw.so", 1); /* RTLD_LAZY: unrelated dataflow PLT calls use im.elf symbols. */
+    if (!dmm_library) {
+        const char *error = dlerror();
+        prints("DMM could not load libBizFw.so");
+        if (error) {
+            prints(" ");
+            prints(error);
+        }
+        prints("\n");
+        return 0;
+    }
+    void (*construct)(void *, uint16_t) =
+        dlsym(dmm_library, "_ZN17OBJAVBBCBASECLASS5DmmChC1Et");
+    void (*destruct)(void *) =
+        dlsym(dmm_library, "_ZN17OBJAVBBCBASECLASS5DmmChD1Ev");
+    int (*alloc_new)(void *, struct dmm_completion *, uint32_t, uint16_t, uint32_t) =
+        dlsym(dmm_library, "_ZN17OBJAVBBCBASECLASS5DmmCh8allocNewEP17dmm_comp_alc_unitjtj");
+    dmm_free = dlsym(dmm_library, "_ZN17OBJAVBBCBASECLASS5DmmCh4freeEP18dmm_comp_free_unittt");
+    if (!construct || !destruct || !alloc_new || !dmm_free) {
+        prints("DMM native entry point unavailable\n");
+        return 0;
+    }
+
+    construct(&dmm_channel, 1U);
+    dmm_destruct = destruct;
+    if (dmm_channel.reply_queue == 0U) {
+        prints("DMM private reply queue unavailable\n");
+        return 0;
+    }
+    struct dmm_completion reply = {0};
+    for (uint32_t i = 0U; i < type_count; ++i) {
+        uint32_t type = types[i];
+        reply = (struct dmm_completion){0};
+        int rc = alloc_new(&dmm_channel, &reply, type, 1U, 0U);
+        prints("DMM alloc type="); print_hex8(type);
+        prints(" rc="); print_hex8((uint32_t)rc);
+        prints(" cmd="); print_hex8(reply.command);
+        prints(" status="); print_hex8((uint32_t)(int32_t)reply.status);
+        prints(" handle="); print_hex8(reply.handle);
+        prints(" extents="); print_hex8(reply.extent_count);
+        prints(" pa="); print_hex8(reply.address);
+        prints(" bytes="); print_hex8(reply.size); prints("\n");
+
+        if (rc || reply.command != 0x8001U || reply.type != type ||
+            reply.queue != (uint16_t)dmm_channel.reply_queue) {
+            return 0;
+        }
+        if (reply.status < 0 && reply.handle == UINT16_MAX && !reply.extent_count) {
+            continue;
+        }
+        if (reply.status != 0 || !reply.handle || reply.handle == UINT16_MAX) {
+            return 0;
+        }
+        dmm_handle = reply.handle;
+        break;
+    }
+    if (!dmm_handle) {
+        return 0;
+    }
+    if (reply.extent_count != 1U || reply.address < 0x1000U ||
+        reply.address >= 0x40000000U || (reply.address & 7U) ||
+        reply.size < bytes || reply.size > 0x40000000U - reply.address) {
+        prints("DMM allocation does not contain one usable DDR span\n");
+        return 0;
+    }
+    if (!map_buffer) {
+        return 1;
+    }
+
+    uint32_t offset = reply.address & 4095U;
+    uint32_t map_size = (offset + bytes + 4095U) & ~4095U;
+    int32_t fd = sys_call2(SYS_open, (uint32_t)(uintptr_t)"/dev/mem", O_RDWR_SYNC);
+    if (fd < 0) {
+        prints("DMM could not open the DMA mapping\n");
+        return 0;
+    }
+    int32_t addr = sys_call6(SYS_mmap2, 0U, map_size, PROT_RW, MAP_SHARED,
+                              (uint32_t)fd, reply.address >> 12);
+    sys_call1(SYS_close, (uint32_t)fd);
+    if (addr < 0 && addr >= -4095) {
+        prints("DMM could not map the DMA extent\n");
+        return 0;
+    }
+    dmm_map_base = (uint32_t)addr;
+    dmm_map_size = map_size;
+    regions[5].va = (volatile uint8_t *)(uintptr_t)(dmm_map_base + offset);
+    mode1_dma_pa = reply.address;
+    return 1;
+}
+
+static int close_capture_destination(void) {
+    int rc = 0;
+    if (dmm_map_size && sys_call2(SYS_munmap, dmm_map_base, dmm_map_size) < 0) {
+        prints("DMM could not unmap the DMA extent\n");
+        return 4;
+    }
+    if (dmm_handle && mode1_writer_may_be_active) {
+        prints("DMM allocation retained because writer idle was not verified\n");
+        rc = 4;
+    } else if (dmm_handle) {
+        struct dmm_completion reply = {0};
+        int result = dmm_free(&dmm_channel, &reply, dmm_handle, 2U);
+        prints("DMM free rc="); print_hex8((uint32_t)result);
+        prints(" cmd="); print_hex8(reply.command);
+        prints(" status="); print_hex8((uint32_t)(int32_t)reply.status);
+        prints(" handle="); print_hex8(reply.handle); prints("\n");
+        if (result || reply.command != 0x8004U || reply.status != 0 ||
+            reply.handle != dmm_handle || reply.queue != (uint16_t)dmm_channel.reply_queue) {
+            rc = 4;
+        }
+    }
+    if (dmm_destruct) {
+        dmm_destruct(&dmm_channel);
+    }
+    if (dmm_library) {
+        dlclose(dmm_library);
+    }
+    return rc;
+}
+#else
+static int open_capture_destination(int map_buffer, int still) {
+    (void)map_buffer;
+    (void)still;
+    prints("Capture requires the Senser DMM build\n");
+    return 0;
+}
+
+static int close_capture_destination(void) {
+    return 0;
+}
+#endif
 
 static volatile uint32_t *reg_ptr(uint32_t pa) {
     for (uint32_t i = 0U; i < 12U; ++i) {
@@ -284,22 +464,34 @@ static void seq_run(uint32_t mode) {
     w32(SEQ_RUN, mode);
     dsb();
     if (mode == 2U) {
-        delay_us(10U);
+        /* FUN_637a8ccc pulses the software trigger with consecutive stores. */
         w32(SEQ_RUN + 8U, 1U);
         dsb();
-        delay_us(10U);
         w32(SEQ_RUN + 8U, 0U);
         dsb();
-        delay_us(10U);
         w32(SEQ_RUN + 8U, 1U);
         dsb();
     }
 }
 
-static void seq_wait_irq(uint32_t timeout_us) {
+struct phase_delay_check {
+    uint32_t expected;
+    uint32_t observed;
+    uint32_t elapsed_ticks;
+};
+
+static void seq_wait_irq(uint32_t timeout_us, struct phase_delay_check *phase) {
     uint32_t t0 = r32(TIMER_READ_PA);
     uint32_t limit_ticks = timeout_us * 2U;
     for (uint32_t spin = 0U; spin < 20000000U; ++spin) {
+        uint32_t elapsed = r32(TIMER_READ_PA) - t0;
+        if (phase) {
+            phase->observed = r32(SYSV_PHASE_DELAY);
+            phase->elapsed_ticks = elapsed;
+            if (phase->observed != phase->expected) {
+                return;
+            }
+        }
         if ((r32(SEQ_IRQ) | r32(SEQ_IRQ + 4U)) & 1U) {
             seq_ack();
             w32(SEQ_RUN, 2U);
@@ -307,7 +499,7 @@ static void seq_wait_irq(uint32_t timeout_us) {
             seq_irqs++;
             return;
         }
-        if ((uint32_t)(r32(TIMER_READ_PA) - t0) >= limit_ticks) {
+        if (elapsed >= limit_ticks) {
             break;
         }
     }
@@ -330,16 +522,15 @@ static int run_seq_burst(const uint8_t *bytes, uint32_t count, uint32_t run_mode
 
     seq_run(run_mode);
     if (wait_irq) {
-        seq_wait_irq(100000U);
+        seq_wait_irq(100000U, 0);
         if (run_mode == 2U && seq_irqs == prev) {
             seq_run(0U);
-            seq_wait_irq(100000U);
+            seq_wait_irq(100000U, 0);
         }
     }
     return !wait_irq || seq_irqs != prev;
 }
 
-#include "cxd90057_hw.h"
 #include "imx284_sensor.h"
 #include "cxd90057_pipeline.h"
 
@@ -570,13 +761,13 @@ static void dump_pipeline(const char *tag) {
     }
 }
 
-static void dump_file(const char *path, const uint8_t *buf, uint32_t len) {
+static int dump_file(const char *path, const uint8_t *buf, uint32_t len) {
     int32_t fd = sys_call3(SYS_open, (uint32_t)(uintptr_t)path, O_WR_CREATE_TRUNC, 0x1a4U);
     if (fd < 0) {
         prints("WARN: open dump failed rc=0x");
         print_hex8((uint32_t)fd);
         prints("\n");
-        return;
+        return 0;
     }
     uint32_t written = write_all(fd, buf, len);
     int32_t close_status = sys_call1(SYS_close, (uint32_t)fd);
@@ -584,13 +775,14 @@ static void dump_file(const char *path, const uint8_t *buf, uint32_t len) {
         prints("WARN: incomplete RAW dump bytes=");
         print_dec(written);
         prints("\n");
-        return;
+        return 0;
     }
     prints("SAVED ");
     prints(path);
     prints(" bytes=");
     print_dec(len);
     prints("\n");
+    return 1;
 }
 
 static uint32_t analyze_and_maybe_dump(const char *dump_path, uint32_t width,
@@ -649,9 +841,9 @@ static uint32_t analyze_and_maybe_dump(const char *dump_path, uint32_t width,
     return nonzero;
 }
 
-static void clear_dst_buf(void) {
+static void clear_dst_buf(uint32_t bytes) {
     volatile uint32_t *p = (volatile uint32_t *)regions[5].va;
-    uint32_t words = BAYER_LIVE_FRAME_BYTES / 4U;
+    uint32_t words = bytes / 4U;
     for (uint32_t i = 0U; i < words; ++i) {
         p[i] = 0U;
     }
@@ -863,41 +1055,97 @@ static int stop_isp0_aif3(void) {
     }
     dsb();
     for (uint32_t i = 0U; i < 10000U; ++i) {
-        if ((r32(ISP0_AIF3_BASE + 0x04U) & (1U << 31)) == 0U) {
+        if (!(r32(ISP0_AIF3_BASE + 0x04U) & 0xc0000000U) &&
+            !(r32(ISP0_AIF3_BASE) & 1U)) {
             return 1;
         }
     }
     return 0;
 }
 
-static void observe_isp0_aif3(void) {
+static int observe_isp0_aif3(uint32_t dst_pa, uint32_t seq_before_frame) {
     uint32_t began = r32(TIMER_READ_PA), last = began, samples = 0U;
     uint32_t busy_seen = 0U, idle_after_busy = 0U, peak = 0U, errors = 0U;
+    int local_trigger_tried = 0;
+    int local_frame_sampled = 0, local_edge_seen = 0;
+    int software_commit = 0, commit_done = 0;
+    uint32_t local_frame = 0U, local_edge_at = 0U;
+    uint32_t commit_delay = udiv64_32(2ULL * r32(SYNCSEQ_EXT_TRIG_TIMER), 72U);
     for (uint32_t i = 0U; i < 4000000U; ++i) {
         uint32_t status = r32(ISP0_AIF3_BASE + 4U);
         uint32_t cursor = r32(ISP0_AIF3_BASE + 0x10U);
-        uint32_t offset = cursor - BAYER_DST_PA;
+        uint32_t offset = cursor - dst_pa;
         uint32_t busy = status >> 31;
         idle_after_busy |= busy_seen & (busy ^ 1U);
         busy_seen |= busy;
         errors |= r32(ISP0_AIF3_BASE + 8U);
-        if (offset <= BAYER_M37_BYTES && offset > peak) {
+        if (busy && offset <= BAYER_M37_BYTES && offset > peak) {
             peak = offset;
         }
         uint32_t now = r32(TIMER_READ_PA);
+        if (!commit_done && ((r32(SEQ_IRQ) | r32(SEQ_IRQ + 4U)) & 1U)) {
+            seq_ack();
+            ++seq_irqs;
+            commit_done = 1;
+        }
+        /* Match the ZVOS still fallback when primary sync never starts SGC0. */
+        if (!local_trigger_tried && !busy_seen && !errors &&
+            now - began >= 400000U && (r32(ISP0_AIF3_BASE) & 1U) &&
+            !(status & BIT(30)) && seq_irqs == seq_before_frame &&
+            !(r32(SEQ_IRQ + 4U) & 1U) &&
+            (r32(SLVSEC_PORT_LOCK(0U)) & SLVSEC_PORT_LANE_MASK) != SLVSEC_PORT_LANE_MASK &&
+            (r32(DFE_DRVSGC0_START_STAT) & (BIT(16) | BIT(0))) == BIT(0)) {
+            local_trigger_tried = 1;
+            w32(DFE_DRVSGC0_START_STAT, 0U);
+            w32(DFE_DRVSGC0_INT_TRIG, r32(DFE_DRVSGC0_INT_TRIG) | BIT(0));
+            dsb();
+            w32(DFE_DRVSGC0_START_STAT, BIT(0));
+            dsb();
+            prints("M37 primary sync stalled; requested internal SGC0 trigger\n");
+        }
+        if (local_trigger_tried && !commit_done && !software_commit && !busy_seen && !errors &&
+            (r32(DFE_DRVSGC0_START_STAT) & BIT(16))) {
+            uint32_t frame = dfe_sgc0_read_counters().frames;
+            if (!local_frame_sampled) {
+                local_frame = frame;
+                local_frame_sampled = 1;
+            } else if (!local_edge_seen && frame != local_frame) {
+                local_edge_seen = 1;
+                local_edge_at = now;
+            }
+            /* The internal SGC0 trigger may not clock the SyncSeq event.
+             * Follow the Mode-1 fallback: wait for a real frame edge, then
+             * launch the already-loaded burst once at the programmed phase. */
+            if (local_edge_seen && now - local_edge_at >= commit_delay &&
+                !((r32(SEQ_IRQ) | r32(SEQ_IRQ + 4U)) & 1U)) {
+                seq_run(2U);
+                software_commit = 1;
+            }
+        }
         if (now - last >= 200000U) {
             print_still_poll_sample(samples++);
             last = now;
         }
-        if (now - began >= 1200000U) {
+        if (idle_after_busy || now - began >= 1200000U) {
             break;
         }
     }
+    prints("M37 commit frame_edge="); print_dec((uint32_t)local_edge_seen);
+    prints(" software="); print_dec((uint32_t)software_commit);
+    prints(" ack="); print_dec((uint32_t)commit_done); prints("\n");
     prints("M37 DMA busy_seen="); print_dec(busy_seen);
     prints(" idle_after_busy="); print_dec(idle_after_busy);
     prints(" peak_offset="); print_dec(peak);
     prints(" errors="); print_hex8(errors);
     prints("\n");
+    uint32_t status = r32(ISP0_AIF3_BASE + 4U);
+    const volatile uint32_t *tail =
+        (const volatile uint32_t *)(regions[5].va + BAYER_M37_BYTES - 8U);
+    return idle_after_busy && peak >= BAYER_M37_BYTES / 2U && !errors &&
+           !(status & 0xc0000000U) && !(r32(ISP0_AIF3_BASE) & 1U) &&
+           r32(ISP0_AIF3_BASE + 0x10U) == 0U &&
+           r32(ISP0_AIF3_BASE + 0x20U) == dst_pa &&
+           tail[0] != BAYER_M37_TAIL && tail[1] != ~BAYER_M37_TAIL;
 }
 
 __attribute__((unused)) static void slvsec_relock_mode5(void) {
@@ -912,43 +1160,69 @@ static void stop_slvs_receivers(void) {
     dsb();
 }
 
-static void run_still_capture(void) {
+static int run_still_capture(void) {
     prints("M37 DFE clocks and route\n");
-    WRITE_TABLE(dfe_still_clock_writes, 0U);
+    for (uint32_t i = 0U; i < sizeof(dfe_still_clock_writes) / sizeof(dfe_still_clock_writes[0]); ++i) {
+        const struct bayer_reg_op *op = &dfe_still_clock_writes[i];
+        if (op->addr != DFE_DRVSGC0_START_STAT) {
+            w32(op->addr, op->value);
+            dsb();
+        }
+    }
     WRITE_TABLE(dfe_still_setup_writes, 0U);
     WRITE_TABLE(imx284_still_pre_writes, 0U);
     run_seq_burst(imx284_still_upload_0, sizeof(imx284_still_upload_0), 2U, 1);
     run_seq_burst(imx284_still_upload_1, sizeof(imx284_still_upload_1), 2U, 1);
+    /* Queue the frame-synchronous commit before arming the still writer. */
+    uint32_t seq_before_frame = seq_irqs;
+    seq_ack();
+    run_seq_burst(imx284_still_upload_2, sizeof(imx284_still_upload_2), 0U, 0);
 
+    volatile uint32_t *tail = (volatile uint32_t *)(regions[5].va + BAYER_M37_BYTES - 8U);
+    tail[0] = BAYER_M37_TAIL;
+    tail[1] = ~BAYER_M37_TAIL;
     w32(ISP0_AIF3_BASE + 0x00U, 2U);
     w32(ISP0_AIF3_BASE + 0x0cU, 0U);
-    w32(ISP0_AIF3_BASE + 0x20U, BAYER_DST_PA);
+    w32(ISP0_AIF3_BASE + 0x20U, mode1_dma_pa);
     w32(ISP0_AIF3_BASE + 0x24U, BAYER_M37_WIDTH * 2U);
     w32(ISP0_AIF3_BASE + 0x28U, 0U);
     w32(ISP0_AIF3_BASE + 0x2cU, BAYER_M37_HEIGHT - 1U);
     dsb();
+    mode1_writer_may_be_active = 1;
     w32(ISP0_AIF3_BASE + 0x00U, 3U);
     dsb();
 
-    run_seq_burst(imx284_still_upload_2, sizeof(imx284_still_upload_2), 0U, 0);
     WRITE_TABLE(dfe_still_start_writes, 0U);
+    if (!(r32(DFE_DRVSGC0_START_STAT) & (BIT(16) | BIT(0)))) {
+        w32(DFE_DRVSGC0_START_STAT, BIT(0));
+        dsb();
+    }
 
-    observe_isp0_aif3();
-    if (stop_isp0_aif3()) {
-        (void)analyze_and_maybe_dump("/tmp/bayer_m37.raw", BAYER_M37_WIDTH,
-                                     BAYER_M37_HEIGHT, BAYER_M37_WIDTH);
-    } else {
+    int complete = observe_isp0_aif3(mode1_dma_pa, seq_before_frame);
+    mode1_writer_may_be_active = !stop_isp0_aif3();
+    int result = 4;
+    if (mode1_writer_may_be_active) {
         prints("M37 ISP0 writer still busy after stop; skipping readback\n");
+    } else if (complete) {
+        if (analyze_and_maybe_dump(0, BAYER_M37_WIDTH, BAYER_M37_HEIGHT, BAYER_M37_WIDTH) &&
+            dump_file("/tmp/bayer_m37.raw", (const uint8_t *)(uintptr_t)regions[5].va,
+                      BAYER_M37_BYTES)) {
+            result = 0;
+        }
+    } else {
+        prints("M37 no completed Bayer frame verified\n");
     }
     w32(0xfc099110U, 0U);
     w32(0xfc098280U, 0U);
     w32(0xfc0ad610U, 0U);
     w32(0xfc0ad600U, 0U);
     w32(0xfc0a1110U, 0U);
+    w32(DFE_DRVSGC0_INT_TRIG, r32(DFE_DRVSGC0_INT_TRIG) & ~BIT(0));
     w32(0xfc0a1210U, 0U);
     w32(0xfc0a1310U, 0U);
     w32(0xfc0a0004U, 0x10U);
     stop_slvs_receivers();
+    return result;
 }
 
 static struct mode1_input_sample sample_mode1_input(void) {
@@ -957,7 +1231,7 @@ static struct mode1_input_sample sample_mode1_input(void) {
     sample.syncseq_count = r32(SYNCSEQ_COUNTER);
     sample.syncseq_timing = r32(SYNCSEQ_EXT_TRIG_TIMER);
     sample.sgc0_status = r32(DFE_DRVSGC0_START_STAT);
-    sample.slvs_status = r32(SLVSEC_PORT_LOCK(0U));
+    sample.slvs_lock = r32(SLVSEC_PORT_LOCK(0U));
     sample.spi_irqs = seq_irqs;
     sample.spi_timeouts = seq_timeouts;
     return sample;
@@ -969,7 +1243,7 @@ static void print_mode1_input(const char *stage, const struct mode1_input_sample
     prints(" 8030="); print_hex8(sample->syncseq_count);
     prints(" 80f4="); print_hex8(sample->syncseq_timing);
     prints(" 1110="); print_hex8(sample->sgc0_status);
-    prints(" f0b0="); print_hex8(sample->slvs_status);
+    prints(" ocma0="); print_hex8(sample->slvs_lock);
     prints(" I="); print_dec(sample->spi_irqs);
     prints(" T="); print_dec(sample->spi_timeouts);
     prints("\n");
@@ -982,12 +1256,260 @@ static void print_mode1_power(const char *stage) {
     prints("\n");
 }
 
-static int run_full(int still_only) {
+static void print_frame_sync_state(const char *stage, uint32_t vertical_before) {
+    prints("MODE1_SYNC "); prints(stage);
+    prints(" sysv_v="); print_hex8(vertical_before);
+    prints(":"); print_hex8(r32(SYSV_COUNTER_V));
+    prints(" sysv="); print_hex8(r32(SYSV_MODE));
+    prints(":"); print_hex8(r32(SYSV_PHASE_DELAY));
+    prints(" port0="); print_hex8(r32(DFE_PORT0_EN));
+    prints(":"); print_hex8(r32(DFE_PORT0_RUN));
+    prints(" ctrl="); print_hex8(r32(SYNCSEQ_BASE));
+    prints(" arb="); print_hex8(r32(SYNCSEQ_ARB_CTRL));
+    prints(":"); print_hex8(r32(SYNCSEQ_ARB_MASK));
+    prints(":"); print_hex8(r32(SYNCSEQ_ARB_STAT));
+    prints("\n");
+}
+
+static int wait_for_sysv_vertical_step(void) {
+    uint32_t previous = r32(SYSV_COUNTER_V);
+    uint32_t start = r32(TIMER_READ_PA);
+    while (r32(SYSV_COUNTER_V) == previous) {
+        if (r32(TIMER_READ_PA) - start >= 80000U) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int wait_for_sysv_delay_window(void) {
+    if (!wait_for_sysv_vertical_step()) {
+        return 0;
+    }
+    /* Both aligned probes observed the baseline return within 150 us. */
+    uint32_t start = r32(TIMER_READ_PA);
+    while (r32(TIMER_READ_PA) - start < 1000U) {
+    }
+    return 1;
+}
+
+static int wait_mode1_frame_count_change(void) {
+    uint32_t first_frame = dfe_sgc0_read_counters().frames;
+    uint32_t start = r32(TIMER_READ_PA);
+    while (dfe_sgc0_read_counters().frames == first_frame) {
+        if (r32(TIMER_READ_PA) - start >= 80000U) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int commit_mode1_on_internal_frame(const struct sgc_timing_cfg *timing) {
+    if (!wait_mode1_frame_count_change()) {
+        return 0;
+    }
+    uint32_t delay_ticks = udiv64_32(2U * r32(SYNCSEQ_EXT_TRIG_TIMER), timing->freq_mhz);
+    uint32_t start = r32(TIMER_READ_PA);
+    while (r32(TIMER_READ_PA) - start < delay_ticks) {
+    }
+    return imx284_commit_mode1_stream(&imx284_live_mode1_profile, 1);
+}
+
+enum ifmt_probe_mode { IFMT_MONITOR, IFMT_START_NOW, IFMT_START_AT_FRAME, IFMT_START_WITH_IIF };
+
+static int sample_mode1_vertical_start(struct sgc0_counters *phase) {
+    uint32_t start = r32(TIMER_READ_PA);
+    while (r32(TIMER_READ_PA) - start < 80000U) {
+        *phase = dfe_sgc0_read_counters();
+        if ((phase->hv >> 16) <= 1U) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int observe_ifmt_timing(enum ifmt_probe_mode mode) {
+    // IIF0 start/enable leaves and the separate SGC timing request words.
+    static const uint16_t iif_offsets[] = {
+        0x000U, 0x008U, 0x074U, 0x100U, 0x110U, 0x120U,
+        0x200U, 0x20cU, 0x210U, 0x234U, 0x238U,
+        0x300U, 0x310U, 0x400U, 0x410U,
+    };
+    enum { iif_count = sizeof(iif_offsets) / sizeof(iif_offsets[0]) };
+    uint32_t iif_before[iif_count];
+    uint32_t iif_at_active[iif_count] = {0U};
+    for (uint32_t i = 0; i < iif_count; ++i) {
+        iif_before[i] = r32(SGC1_TOP_BASE + iif_offsets[i]);
+    }
+    // Registers written by the native DFE DRAM ticket transition at 0x6379fef0.
+    static const uint32_t dram_ticket_registers[] = {
+        0xfc01c044U, 0xfc01c05cU, 0xfc01c060U, 0xfc01c070U,
+    };
+    enum { dram_count = sizeof(dram_ticket_registers) / sizeof(dram_ticket_registers[0]) };
+    uint32_t dram_before[dram_count];
+    uint32_t dram_at_active[dram_count] = {0U};
+    int captured_active_registers = 0;
+    for (uint32_t i = 0; i < dram_count; ++i) {
+        dram_before[i] = r32(dram_ticket_registers[i]);
+    }
+    uint32_t first_frame = dfe_ifmt_read_frame_count();
+    uint32_t samples = 0U, active = 0U, h_nonzero = 0U, max_h = 0U, max_v = 0U;
+    uint32_t first_hv = 0x3fff3fffU, last_hv = first_hv;
+    uint32_t sif_at_active = 0U;
+    uint32_t bof_before = r32(DFE_LNKSGC_BOF) & 1U;
+    uint32_t bof_seen = bof_before;
+    uint32_t header_seen[2] = {0U, 0U};
+    uint32_t errors_before[2] = {r32(SLVSEC_PORT_ERR_COUNT(0U)), r32(SLVSEC_PORT_ERR_COUNT(1U))};
+    // Ofmt_Mwrap0::Dump reports these two low-25-bit tcnt fields.
+    const uint32_t mwrap_tcnt_mask = (1U << 25) - 1U;
+    uint32_t mwrap_before[2] = {r32(0xfc0a7044U) & mwrap_tcnt_mask,
+                                r32(0xfc0a7054U) & mwrap_tcnt_mask};
+    uint32_t mwrap_changes[2] = {0U, 0U};
+    struct sgc0_counters start_phase = {0};
+    if (mode == IFMT_START_AT_FRAME && !sample_mode1_vertical_start(&start_phase)) {
+        prints("IFMT_START vertical start timeout\n");
+        return 0;
+    }
+    if (mode != IFMT_MONITOR) {
+        if (mode != IFMT_START_AT_FRAME) {
+            start_phase = dfe_sgc0_read_counters();
+        }
+        dfe_ifmt_start_mode1(0);
+    }
+    uint32_t start = r32(TIMER_READ_PA);
+    uint32_t previous_sample = start - 23U;
+    while (r32(TIMER_READ_PA) - start < 240000U) {
+        uint32_t now = r32(TIMER_READ_PA);
+        if (now - previous_sample < 23U) {
+            continue;
+        }
+        previous_sample = now;
+        ++samples;
+        bof_seen |= r32(DFE_LNKSGC_BOF) & 1U;
+        header_seen[0] |= r32(SLVSEC_PORT_HEADER_STATUS(0U));
+        header_seen[1] |= r32(SLVSEC_PORT_HEADER_STATUS(1U));
+        if (!(r32(DFE_RCVSGC_BASE + 0x10U) & BIT(16))) {
+            continue;
+        }
+        ++active;
+        mwrap_changes[0] |= (r32(0xfc0a7044U) & mwrap_tcnt_mask) ^ mwrap_before[0];
+        mwrap_changes[1] |= (r32(0xfc0a7054U) & mwrap_tcnt_mask) ^ mwrap_before[1];
+        if (!captured_active_registers) {
+            for (uint32_t i = 0; i < iif_count; ++i) {
+                iif_at_active[i] = r32(SGC1_TOP_BASE + iif_offsets[i]);
+            }
+            for (uint32_t i = 0; i < dram_count; ++i) {
+                dram_at_active[i] = r32(dram_ticket_registers[i]);
+            }
+            captured_active_registers = 1;
+        }
+        uint32_t hv = dfe_ifmt_read_hv_count();
+        if (hv == 0x3fff3fffU) {
+            continue;
+        }
+        if (first_hv == 0x3fff3fffU) {
+            first_hv = hv;
+            sif_at_active = r32(DFE_SIF2_STATUS);
+        }
+        last_hv = hv;
+        uint32_t h = hv & 0x3fffU;
+        uint32_t v = (hv >> 16) & 0x3fffU;
+        h_nonzero += h != 0U;
+        if (h > max_h) {
+            max_h = h;
+        }
+        if (v > max_v) {
+            max_v = v;
+        }
+    }
+    if (mode != IFMT_MONITOR) {
+        prints("IFMT_START SGC0 hv="); print_hex8(start_phase.hv);
+        prints(" frame="); print_hex8(start_phase.frames); prints("\n");
+    }
+    prints("IFMT_TIMING samples="); print_dec(samples);
+    prints(" active="); print_dec(active);
+    prints(" h_nonzero="); print_dec(h_nonzero);
+    prints(" max_h="); print_dec(max_h);
+    prints(" max_v="); print_dec(max_v);
+    prints(" hv="); print_hex8(first_hv);
+    prints(":"); print_hex8(last_hv);
+    prints(" frames="); print_hex8(first_frame);
+    prints(":"); print_hex8(dfe_ifmt_read_frame_count());
+    prints(" sif="); print_hex8(sif_at_active);
+    prints(" output_gates="); print_hex8(r32(DFE_TOP_BRIDGE_SET)); prints("\n");
+    prints("IFMT_LINK dpath="); print_dec(r32(DFE_LNKSGC_DPATH) & 0xfU);
+    prints(" bof="); print_dec(bof_before);
+    prints(":"); print_dec(bof_seen);
+    prints(":"); print_dec(r32(DFE_LNKSGC_BOF) & 1U);
+    prints(" hdr="); print_hex8(header_seen[0]); prints(":"); print_hex8(header_seen[1]);
+    for (uint32_t port = 0; port < 2U; ++port) {
+        prints(" errcnt"); print_dec(port); prints("="); print_hex8(errors_before[port]);
+        prints(":"); print_hex8(r32(SLVSEC_PORT_ERR_COUNT(port)));
+    }
+    prints("\n");
+    prints("IFMT_DRAM active="); print_dec(captured_active_registers);
+    for (uint32_t i = 0; i < dram_count; ++i) {
+        prints(" "); print_hex8(dram_ticket_registers[i]); prints("=");
+        print_hex8(dram_before[i]); prints(":");
+        print_hex8(dram_at_active[i]); prints(":");
+        print_hex8(r32(dram_ticket_registers[i]));
+    }
+    prints("\n");
+    prints("IFMT_MWRAP tcnt0="); print_hex8(mwrap_before[0]);
+    prints(" changed_bits="); print_hex8(mwrap_changes[0]);
+    prints(" tcnt1="); print_hex8(mwrap_before[1]);
+    prints(" changed_bits="); print_hex8(mwrap_changes[1]);
+    prints("\n");
+    prints("IFMT_IIF0 active="); print_dec(captured_active_registers);
+    for (uint32_t i = 0; i < iif_count; ++i) {
+        prints(" "); print_hex8(iif_offsets[i]); prints("=");
+        print_hex8(iif_before[i]); prints(":"); print_hex8(iif_at_active[i]);
+    }
+    prints("\n");
+    return 1;
+}
+
+/* Match the passive stock ISP route trace and include the Mwrap port enable. */
+static const uint32_t mode1_route_words[] = {
+    DFE_TOP_BRIDGE_SET, 0xfc0a7000U, 0xfc0a7004U, 0xfc0a7044U, 0xfc0a7054U,
+    IIF0_SGC2_ENABLE, IIF0_SGC2_REQUEST, IIF0_SGC3_ENABLE, IIF0_SGC3_REQUEST,
+    0xf3122000U, 0xf3122130U, 0xf3122138U, 0xf3122144U, 0xf3122148U, 0xf3122160U,
+    0xf3123000U, 0xf3123130U, 0xf3123138U, 0xf3123144U, 0xf3123148U, 0xf3123160U,
+    ISP0_AIF3_BASE, ISP0_AIF3_BASE + 4U, ISP0_AIF3_BASE + 0x10U,
+    DFE_RDCW0_CTL, DFE_RDCW0_STATUS, DFE_RDCW0_CURSOR,
+};
+
+#define MODE1_ROUTE_WORD_COUNT (sizeof(mode1_route_words) / sizeof(mode1_route_words[0]))
+
+static void sample_mode1_route(uint32_t *values) {
+    for (uint32_t i = 0U; i < MODE1_ROUTE_WORD_COUNT; ++i) {
+        values[i] = r32(mode1_route_words[i]);
+    }
+}
+
+static void print_mode1_route(const char *phase, const uint32_t *values) {
+    prints("MODE1_ROUTE "); prints(phase);
+    for (uint32_t i = 0U; i < MODE1_ROUTE_WORD_COUNT; ++i) {
+        prints(" "); print_hex8(mode1_route_words[i]);
+        prints("="); print_hex8(values[i]);
+    }
+    prints("\n");
+}
+
+enum mode1_dma_route { MODE1_ISP0, MODE1_RDCW0, MODE1_RDCW0_PACKED };
+
+_Static_assert(IMX284_MODE1_STRIDE_PIXELS % 16U == 0, "packed W0 needs whole blocks");
+
+static int run_full(int still_only, int frame_sync, int test_phase_delay,
+                    enum ifmt_probe_mode ifmt_probe, enum mode1_dma_route route) {
+    int direct_raw = route != MODE1_ISP0;
+    int packed = route == MODE1_RDCW0_PACKED;
     prints("FULL check RdcW0\n");
     uint32_t initial_status = r32(RDCW0_BASE + 4U);
     prints("FULL check ISP0 AIF3\n");
     uint32_t isp0_status = r32(ISP0_AIF3_BASE + 4U);
-    if ((initial_status & 0xc0000000U) || (r32(ISP0_AIF3_BASE) & 1U) || (isp0_status & 0xc0000000U)) {
+    if ((initial_status & 0xc0000000U) || (r32(DFE_RDCW0_CTL) & 1U) ||
+        (r32(ISP0_AIF3_BASE) & 1U) || (isp0_status & 0xc0000000U)) {
         prints("RAW writer busy or stopping at entry: rdc=");
         print_hex8(initial_status);
         prints(" isp0=");
@@ -995,12 +1517,28 @@ static int run_full(int still_only) {
         prints("\n");
         return 3;
     }
-    if (still_only) {
-        prints("FULL power-save wake\n");
-        psave_imager_wake();
+    if (r32(DFE_DRVSGC0_START_STAT) & (BIT(16) | BIT(0))) {
+        prints("Stock sensor timing is active or armed\n");
+        return 3;
     }
+    if (!ifmt_probe) {
+        if (!still_only && (r32(IIF0_SGC2_ENABLE) || r32(IIF0_SGC2_REQUEST) ||
+                            r32(IIF0_SGC3_ENABLE) || r32(IIF0_SGC3_REQUEST))) {
+            prints("MODE1 requires idle and disabled IIF SGC2 and SGC3\n");
+            return 3;
+        }
+        if (!open_capture_destination(1, still_only)) {
+            return 3;
+        }
+    }
+    uint32_t entry_req0 = r32(PMU_PWR_REQ0);
+    uint32_t entry_req1 = r32(PMU_PWR_REQ1);
+    prints("FULL power-save wake\n");
+    psave_imager_wake();
 
-    clear_dst_buf();
+    if (!ifmt_probe) {
+        clear_dst_buf(still_only ? BAYER_M37_BYTES : BAYER_LIVE_FRAME_BYTES);
+    }
 
     if (still_only) {
         uint32_t pwr_cnt = (uint32_t)(sizeof(imx284_power_on_ops) / sizeof(imx284_power_on_ops[0]));
@@ -1051,7 +1589,7 @@ static int run_full(int still_only) {
         delay_us(20000U);
 
         prints("MODE37 direct cold start\n");
-        run_still_capture();
+        int result = run_still_capture();
         w32(0xfc0a1410U, 0U);
 
         w32(SEQ_PORT, r32(SEQ_PORT) & ~1U);
@@ -1062,11 +1600,15 @@ static int run_full(int still_only) {
         dfe_irq_disable_channel(DFE_IRQ_CH_SYNCSEQ_AUX);
         soc_crg_disable(SOC_CLK_SLVS_IMAGER);
         imx284_power_off();
-        w32(PMU_PWR_REQ0, 1U);
-        w32(PMU_PWR_REQ1, 1U);
+        if (entry_req0) {
+            w32(PMU_PWR_REQ0, entry_req0);
+        }
+        if (entry_req1) {
+            w32(PMU_PWR_REQ1, entry_req1);
+        }
         dsb();
-        prints("CLEANED_IDLE\n");
-        return 0;
+        prints(mode1_writer_may_be_active ? "CLEANED_WRITER_PENDING\n" : "CLEANED_IDLE\n");
+        return result;
     }
 
     /* ---- Standalone Mode-1 Readout (Ghidra-verified behavioral pipeline) ---- */
@@ -1076,6 +1618,7 @@ static int run_full(int still_only) {
         IMX284_MODE1_LEAD_US
     };
     uint32_t dfe_timer_gate = 0U;
+    uint32_t vertical_before_commit = 0U;
     int result = 0;
 
     /* Kernel upm owns the PMU requests and the DDR-B transition. */
@@ -1120,6 +1663,7 @@ static int run_full(int still_only) {
     prints("FULL Phase-1 clocks (Mode 1, DfeTop off)\n");
     dfe_drv_sgc0_and_syncseq_init();
     camcore_sgc1_init(mode1_timing.freq_mhz);
+    dfe_sif0_init();
     struct mode1_input_sample dfe_init = sample_mode1_input();
 
     combophy_afe_and_slvsec_init();
@@ -1148,17 +1692,101 @@ static int run_full(int still_only) {
     struct mode1_input_sample mode_uploads = sample_mode1_input();
     syncseq_configure_timing(&mode1_timing);
     print_mode1_power("BEFORE_SGC0");
-    /* Queue the frame-triggered commit before the first possible SGC0 edge. */
-    if (!imx284_arm_mode1_stream(&imx284_live_mode1_profile)) {
-        prints("MODE1 could not queue the frame-triggered commit\n");
+    uint32_t request_before = r32(DFE_DRVSGC0_START_STAT);
+    if ((request_before & (BIT(16) | BIT(0))) == BIT(0)) {
+        dfe_sgc0_set_start_request(0U);
+    }
+    prints("MODE1 SGC0 pre-start request="); print_hex8(request_before);
+    prints(":"); print_hex8(r32(DFE_DRVSGC0_START_STAT)); prints("\n");
+    /* Establish sensor timing and receiver lock before enabling the DFE route. */
+    if (frame_sync) {
+        seq_ack();
+        if (!imx284_commit_mode1_stream(&imx284_live_mode1_profile, 0)) {
+            prints("MODE1 could not queue the frame-synchronous stream commit\n");
+            result = 4;
+            goto mode1_stop_input;
+        }
+        struct mode1_input_sample armed = sample_mode1_input();
+        print_mode1_input("SPI2_ARMED", &armed);
+        vertical_before_commit = r32(SYSV_COUNTER_V);
+        print_frame_sync_state("SPI2_ARMED", vertical_before_commit);
+    }
+    uint32_t irqs_before_commit = seq_irqs;
+    /* SystemDelay.cpp passes the selected delay through FUN_63d9165a (×54). */
+    const uint32_t sysv_delay_scale = 54U;
+    const uint32_t selected_delay = 857U;
+    const uint32_t phase_target = selected_delay * sysv_delay_scale;
+    uint32_t phase_original = 0U;
+    uint32_t phase_latched = 0U;
+    uint32_t phase_vertical = 0U;
+    struct phase_delay_check phase = {phase_target, 0U, 0U};
+    if (test_phase_delay) {
+        phase_original = r32(SYSV_PHASE_DELAY);
+        if (r32(SYSV_MODE) != 0U || phase_original != 500U * sysv_delay_scale) {
+            prints("MODE1 phase test requires SYSV mode 0 and original delay 500\n");
+            result = 4;
+            goto mode1_stop_input;
+        }
+        if (!wait_for_sysv_delay_window() || r32(SYSV_PHASE_DELAY) != phase_original) {
+            prints("MODE1 no stable SYSV baseline at the next vertical step\n");
+            result = 4;
+            goto mode1_stop_input;
+        }
+        phase_vertical = r32(SYSV_COUNTER_V);
+        w32(SYSV_PHASE_DELAY, phase_target);
+        dsb();
+        phase_latched = r32(SYSV_PHASE_DELAY);
+    }
+    dfe_drv_sgc0_configure_and_start(&mode1_timing, frame_sync ? 1U : 0U, 1U);
+    struct mode1_input_sample sgc_request = sample_mode1_input();
+    if (frame_sync) {
+        seq_wait_irq(100000U, test_phase_delay ? &phase : 0);
+    } else {
+        if (!commit_mode1_on_internal_frame(&mode1_timing)) {
+            prints("MODE1 internal frame or stream commit did not complete\n");
+        }
+    }
+    struct mode1_input_sample stream_upload = sample_mode1_input();
+    if (test_phase_delay) {
+        uint32_t phase_end = r32(SYSV_PHASE_DELAY);
+        uint32_t phase_end_vertical = r32(SYSV_COUNTER_V);
+        if (phase_end == phase_target) {
+            w32(SYSV_PHASE_DELAY, phase_original);
+            dsb();
+        }
+        uint32_t phase_restored = r32(SYSV_PHASE_DELAY);
+        prints("MODE1_PHASE original="); print_hex8(phase_original);
+        prints(" expected="); print_hex8(phase_target);
+        prints(" latched="); print_hex8(phase_latched);
+        prints(" observed="); print_hex8(phase.observed);
+        prints(" end="); print_hex8(phase_end);
+        prints(" restored="); print_hex8(phase_restored);
+        prints(" cache="); print_dec(r32(SYSTEM_DELAY_CACHE_PA));
+        prints(" sysv_v="); print_hex8(phase_vertical);
+        prints(":"); print_hex8(phase_end_vertical);
+        prints(" wait_us="); print_dec(phase.elapsed_ticks / 2U);
+        prints("\n");
+        if (phase_latched != phase_target || phase.observed != phase_target || phase_end != phase_target ||
+            phase_restored != phase_original) {
+            prints("MODE1 phase delay did not hold or restore as expected\n");
+            result = 4;
+        }
+    }
+    if (frame_sync) {
+        print_frame_sync_state("AFTER_WAIT", vertical_before_commit);
+    }
+    if (result != 0 || stream_upload.spi_irqs == irqs_before_commit) {
+        print_mode1_input("SGC_REQUEST", &sgc_request);
+        prints("MODE1 SGC0 trigger selector="); print_hex8(r32(DFE_DRVSGC0_INT_TRIG));
+        prints(":"); print_hex8(r32(DFE_DRVSGC0_EXT_SYNC)); prints("\n");
+        print_mode1_input(test_phase_delay && phase.observed != phase.expected ?
+                          "SPI2_PHASE_REVERTED" : "SPI2_TIMEOUT", &stream_upload);
+        if (stream_upload.spi_irqs == irqs_before_commit) {
+            prints("MODE1 stream commit did not complete\n");
+        }
         result = 4;
         goto mode1_stop_input;
     }
-    struct mode1_input_sample stream_armed = sample_mode1_input();
-    dfe_drv_sgc0_configure_and_start(&mode1_timing, 1U, 1U);
-    struct mode1_input_sample sgc_request = sample_mode1_input();
-    seq_wait_irq(100000U);
-    struct mode1_input_sample stream_upload = sample_mode1_input();
     delay_us(15000U);
     struct mode1_input_sample link = sample_mode1_input();
     print_mode1_power("RX_LINK");
@@ -1166,40 +1794,46 @@ static int run_full(int still_only) {
     print_mode1_input("DFE_INIT", &dfe_init);
     print_mode1_input("SENSOR_WAKE", &sensor_wake);
     print_mode1_input("MODE_SPI01", &mode_uploads);
-    print_mode1_input("SPI2_ARMED", &stream_armed);
     print_mode1_input("SGC_REQUEST", &sgc_request);
-    print_mode1_input("SPI2_WAIT_END", &stream_upload);
+    print_mode1_input("SPI2_COMMITTED", &stream_upload);
     print_mode1_input("RX_LINK", &link);
 
-    /* Probe the native counter latches on the timeout path, after the SPI wait. */
-    if ((link.sgc0_status & BIT(16)) == 0U) {
-        struct sgc0_counters first = dfe_sgc0_read_counters();
-        delay_us(20000U);
-        struct sgc0_counters second = dfe_sgc0_read_counters();
-        prints("SGC0_COUNTERS hv="); print_hex8(first.hv);
-        prints(":"); print_hex8(second.hv);
-        prints(" frames="); print_hex8(first.frames);
-        prints(":"); print_hex8(second.frames); prints("\n");
+    /* Read the native counter latches before handing a destination to RdcW0. */
+    struct sgc0_counters first = dfe_sgc0_read_counters();
+    delay_us(20000U);
+    struct sgc0_counters second = dfe_sgc0_read_counters();
+    prints("SGC0_COUNTERS hv="); print_hex8(first.hv);
+    prints(":"); print_hex8(second.hv);
+    prints(" frames="); print_hex8(first.frames);
+    prints(":"); print_hex8(second.frames); prints("\n");
+    if (first.hv == second.hv && first.frames == second.frames) {
+        prints("MODE1 SGC0 timing counters are stalled before DFE route\n");
+        result = 4;
+        goto mode1_stop_input;
     }
 
     prints("POST_LINK 1110="); print_hex8(r32(DFE_DRVSGC0_START_STAT));
     prints(" 8030="); print_hex8(r32(SYNCSEQ_COUNTER));
-    prints(" f0b0="); print_hex8(r32(SLVSEC_PORT_LOCK(0U)));
-    prints(":"); print_hex8(r32(SLVSEC_PORT_BASE(0U) + 0xb4U));
-    prints(" f1b0="); print_hex8(r32(SLVSEC_PORT_LOCK(1U)));
-    prints(":"); print_hex8(r32(SLVSEC_PORT_BASE(1U) + 0xb4U));
+    prints(" ocma0="); print_hex8(link.slvs_lock);
+    prints(" ocma1="); print_hex8(r32(SLVSEC_PORT_LOCK(1U)));
+    prints(" oerr0="); print_hex8(r32(SLVSEC_PORT_ERROR(0U)));
+    prints(" oerr1="); print_hex8(r32(SLVSEC_PORT_ERROR(1U)));
     prints(" I="); print_dec(seq_irqs);
     prints(" T="); print_dec(seq_timeouts);
     prints("\n");
 
-    dfe_top_enable_and_route_mode1(BAYER_DST_PA, IMX284_MODE1_WIDTH,
-                                   IMX284_MODE1_HEIGHT, IMX284_MODE1_STRIDE_PIXELS,
-                                   &dfe_timer_gate);
-    /* In stock EE-02 the first frame and SLVS lock precede the CamCore route change. */
+    if ((link.sgc0_status & BIT(16)) == 0U ||
+        (link.slvs_lock & SLVSEC_PORT_LANE_MASK) != SLVSEC_PORT_LANE_MASK) {
+        prints("MODE1 SGC0 or SLVS-EC inactive before DFE route\n");
+        result = 4;
+        goto mode1_stop_input;
+    }
+
+    /* In stock Mode 1, lock is present before the formatter starts. */
+    dfe_top_enable_and_route_mode1(&dfe_timer_gate, direct_raw);
     camcore_sgc1_start_mode1(&mode1_timing);
     prints("CAMCORE_ROUTE sgc1="); print_hex8(r32(CAMCORE_SYNC_ROUTE(SGC1_TOP_BASE)));
     prints(" isp0="); print_hex8(r32(CAMCORE_SYNC_ROUTE(ISP0_SYNC_BASE))); prints("\n");
-
 
     uint32_t sgc0_a = r32(DFE_DRVSGC0_START_STAT);
     delay_us(10000U);
@@ -1216,14 +1850,108 @@ static int run_full(int still_only) {
     prints(" 0560="); print_hex8(r32(DFE_TOP_ERR_MASK_SET));
     prints("\n");
 
-    for (uint32_t s = 0U; s < 5U; ++s) {
-        delay_us(100000U);
-        if (s == 1U && r32(RDCW0_BASE + 0x10U) == 0U) {
-            w32(DFE_RDCW0_ADDR, BAYER_DST_PA);
-            w32(DFE_RDCW0_CTL, 3U);
-            dsb();
-            prints("REARM\n");
+    if (ifmt_probe) {
+        int test_iif = ifmt_probe == IFMT_START_WITH_IIF;
+        if (test_iif && (r32(IIF0_SGC2_ENABLE) || r32(IIF0_SGC2_REQUEST) ||
+                         r32(IIF0_SGC3_ENABLE) || r32(IIF0_SGC3_REQUEST))) {
+            prints("IFMT IIF test requires idle and disabled SGC2 and SGC3\n");
+            result = 4;
+            goto mode1_disable_top;
         }
+        if (test_iif) {
+            camcore_iif0_set_aux_sgc_enable(1U);
+        }
+        if (!observe_ifmt_timing(ifmt_probe)) {
+            result = 4;
+        }
+        if (test_iif) {
+            camcore_iif0_set_aux_sgc_enable(0U);
+            prints("IFMT IIF test restored SGC2/3 enables\n");
+        }
+        goto mode1_disable_top;
+    }
+
+    uint32_t receive_before = dfe_ifmt_read_frame_count();
+    prints("MODE1 IFMT at DMA arm frames="); print_hex8(receive_before); prints("\n");
+    uint32_t route_before[MODE1_ROUTE_WORD_COUNT];
+    uint32_t route_first_receive[MODE1_ROUTE_WORD_COUNT];
+    uint32_t route_end[MODE1_ROUTE_WORD_COUNT];
+    /* Native IIF start (0x637767c0) enables SGC2/3 only for CamCore/ISP0 routes;
+     * direct RdcW0 (res=0x2f) stays inside DFE without touching IIF0 SGC2/3. */
+    if (!direct_raw) {
+        camcore_iif0_set_aux_sgc_enable(1U);
+    }
+    sample_mode1_route(route_before);
+    uint32_t bof_at_arm = r32(DFE_LNKSGC_BOF) & 1U;
+    uint32_t capture_start = r32(TIMER_READ_PA);
+    mode1_writer_may_be_active = 1;
+    uint32_t writer_base = direct_raw ? DFE_RDCW0_BASE : ISP0_AIF3_BASE;
+    uint32_t stride_bytes = packed ? IMX284_MODE1_STRIDE_PIXELS / 16U * 24U
+                                   : IMX284_MODE1_STRIDE_PIXELS * 2U;
+    uint32_t frame_bytes = stride_bytes * IMX284_MODE1_HEIGHT;
+    if (direct_raw) {
+        prints(packed ? "MODE1 DMA route=rdcw0-packed\n" : "MODE1 DMA route=rdcw0\n");
+        /* Aligned test rectangle. The actual RdcW0 input width is unverified. */
+        uint32_t width = packed ? IMX284_MODE1_STRIDE_PIXELS : IMX284_MODE1_WIDTH;
+        dfe_rdcw0_configure_and_start(mode1_dma_pa, width, IMX284_MODE1_HEIGHT,
+                                      IMX284_MODE1_STRIDE_PIXELS, packed);
+    } else {
+        w32(0xf3002000U, 0x00001000U);
+        w32(ISP0_AIF3_BASE + 0x00U, 2U);
+        w32(ISP0_AIF3_BASE + 0x0cU, 0U);
+        w32(ISP0_AIF3_BASE + 0x20U, mode1_dma_pa);
+        w32(ISP0_AIF3_BASE + 0x24U, IMX284_MODE1_WIDTH * 2U);
+        w32(ISP0_AIF3_BASE + 0x28U, (IMX284_MODE1_STRIDE_PIXELS - IMX284_MODE1_WIDTH) * 2U);
+        w32(ISP0_AIF3_BASE + 0x2cU, IMX284_MODE1_HEIGHT - 1U);
+        dsb();
+        w32(ISP0_AIF3_BASE + 0x00U, 3U);
+        dsb();
+    }
+    dfe_ifmt_start_mode1(direct_raw);
+
+    uint32_t peak = 0U, busy_seen = 0U, completed = 0U, fifo_errors = 0U;
+    uint32_t receive_active_seen = 0U, link_active_seen = 0U;
+    uint32_t active_receive_hv = 0x3fff3fffU;
+    uint32_t first_busy = UINT32_MAX, first_receive = UINT32_MAX, first_bof = UINT32_MAX;
+    uint32_t aif_status = 0U;
+    for (uint32_t s = 0U; s < 5U; ++s) {
+        uint32_t started = r32(TIMER_READ_PA);
+        uint32_t next_latch = 0U;
+        do {
+            uint32_t busy = r32(writer_base + 4U) >> 31;
+            uint32_t offset = r32(writer_base + 0x10U) - mode1_dma_pa;
+            if (offset <= frame_bytes && offset > peak) {
+                peak = offset;
+            }
+            completed |= busy_seen & (busy ^ 1U);
+            busy_seen |= busy;
+            fifo_errors |= r32(writer_base + 8U) & 0x1fU;
+            uint32_t receive_active = r32(DFE_RCVSGC_BASE + 0x10U) & BIT(16);
+            receive_active_seen |= receive_active;
+            link_active_seen |= r32(DFE_LNKSGC_BASE + 0x10U) & BIT(16);
+            uint32_t now = r32(TIMER_READ_PA);
+            uint32_t since_arm = now - capture_start;
+            if (busy && first_busy == UINT32_MAX) {
+                first_busy = since_arm;
+            }
+            if (first_bof == UINT32_MAX && (r32(DFE_LNKSGC_BOF) & 1U)) {
+                first_bof = since_arm;
+            }
+            if (receive_active && first_receive == UINT32_MAX) {
+                first_receive = since_arm;
+                sample_mode1_route(route_first_receive);
+            }
+            aif_status |= r32(DFE_AIF_TOP_BASE + 4U) & (BIT(2) | BIT(1));
+            uint32_t elapsed = now - started;
+            if (receive_active && active_receive_hv == 0x3fff3fffU && elapsed >= next_latch) {
+                active_receive_hv = dfe_ifmt_read_hv_count();
+                next_latch = elapsed + 1000U;
+            }
+        } while (!completed && r32(TIMER_READ_PA) - started < 400000U);
+        uint32_t receive_hv = dfe_ifmt_read_hv_count();
+        uint32_t receive_frames = dfe_ifmt_read_frame_count();
+        prints("MODE1 IFMT HVcnt="); print_hex8(receive_hv);
+        prints(" Fcnt="); print_hex8(receive_frames); prints("\n");
         print_poll_sample(s);
         prints("POLL s="); print_dec(s);
         prints(" 8030="); print_hex8(r32(SYNCSEQ_COUNTER));
@@ -1233,25 +1961,64 @@ static int run_full(int still_only) {
             dump_pipeline("P0");
             dump_regs_bin("/tmp/regs_bayer.bin");
         }
+        if (completed) {
+            break;
+        }
     }
 
-    int rdc_idle = stop_rdcw0();
+    sample_mode1_route(route_end);
+    print_mode1_route("before_arm", route_before);
+    if (first_receive != UINT32_MAX) {
+        print_mode1_route("first_receive", route_first_receive);
+    }
+    print_mode1_route("end", route_end);
+    prints("MODE1 IFMT receive_active_seen="); print_dec(receive_active_seen != 0U);
+    prints(" link_active_seen="); print_dec(link_active_seen != 0U); prints("\n");
+    prints("MODE1 IFMT active HVcnt="); print_hex8(active_receive_hv); prints("\n");
+    prints("MODE1 DMA busy="); print_dec(busy_seen);
+    prints(" completed="); print_dec(completed);
+    prints(" peak="); print_dec(peak);
+    prints(" fifo_errors="); print_hex8(fifo_errors); prints("\n");
+    prints("MODE1 W0 timing ticks busy="); print_hex8(first_busy);
+    prints(" receive="); print_hex8(first_receive);
+    prints(" bof="); print_dec(bof_at_arm); prints(":"); print_hex8(first_bof);
+    prints(" aif_err_dly="); print_hex8(aif_status); prints("\n");
+    if (direct_raw) {
+        /* Native CamAif stop (0x63d23408) stops the formatter before AIF. */
+        dfe_rdcw0_disable_formatter();
+    }
+    int rdc_idle = direct_raw ? stop_rdcw0() : stop_isp0_aif3();
+    mode1_writer_may_be_active = !rdc_idle;
     if (!rdc_idle) {
-        prints("MODE1 RdcW0 still busy after stop; skipping readback\n");
-    } else if (dst_has_nonzero()) {
-        (void)analyze_and_maybe_dump("/tmp/bayer_full.raw", IMX284_MODE1_WIDTH,
-                                     IMX284_MODE1_HEIGHT, IMX284_MODE1_STRIDE_PIXELS);
+        prints("MODE1 writer still busy after stop; skipping readback\n");
+        result = 4;
+    } else if (completed && !fifo_errors &&
+               peak >= (packed ? frame_bytes : frame_bytes - stride_bytes) &&
+               dst_has_nonzero()) {
+        if (packed) {
+            dump_file("/tmp/bayer_packed.bin", (const uint8_t *)(uintptr_t)regions[5].va,
+                      frame_bytes);
+        } else if (!analyze_and_maybe_dump("/tmp/bayer_full.raw", IMX284_MODE1_WIDTH,
+                                    IMX284_MODE1_HEIGHT, IMX284_MODE1_STRIDE_PIXELS)) {
+            result = 4;
+        }
     } else {
-        prints("MODE1 PIX nonzero=0 (skipping MODE37 fallback to preserve idle state)\n");
+        prints("MODE1 no completed Bayer frame verified\n");
+        result = 4;
     }
 
     if (!rdc_idle) {
-        stop_rdcw0();
+        mode1_writer_may_be_active = !(direct_raw ? stop_rdcw0() : stop_isp0_aif3());
     }
+mode1_disable_top:
     dfe_top_disable(dfe_timer_gate);
+    if (!ifmt_probe) {
+        camcore_iif0_set_aux_sgc_enable(0U);
+    }
 
 mode1_stop_input:
     if (result != 0) {
+        dfe_sgc0_set_start_request(0U);
         slvsec_rx_stop();
     }
     camcore_sgc1_stop();
@@ -1268,13 +2035,19 @@ mode1_release_control:
     dfe_irq_disable_channel(DFE_IRQ_CH_SYNCSEQ_AUX);
     soc_crg_disable(SOC_CLK_SLVS_IMAGER);
     imx284_power_off();
+    if (entry_req0) {
+        w32(PMU_PWR_REQ0, entry_req0);
+    }
+    if (entry_req1) {
+        w32(PMU_PWR_REQ1, entry_req1);
+    }
     dsb();
-    prints("CLEANED_IDLE\n");
+    prints(mode1_writer_may_be_active ? "CLEANED_WRITER_PENDING\n" : "CLEANED_IDLE\n");
     return result;
 }
 
 static int run_rdcw0(void) {
-    clear_dst_buf();
+    clear_dst_buf(BAYER_LIVE_FRAME_BYTES);
     uint32_t orig_a0154 = r32(0xfc0a0154U);
     uint32_t orig_a0180 = r32(0xfc0a0180U);
     uint32_t orig_a8700 = r32(0xfc0a8700U);
@@ -1299,7 +2072,7 @@ static int run_rdcw0(void) {
         }
     }
     w32(0xfc0a1350U, 0x00000000U);
-    w32(0xfc0a1354U, 0x01fb0263U);
+    w32(0xfc0a1354U, 0x01fb0497U);
     w32(0xfc0a1358U, 0x3ffe3ffeU);
     w32(0xfc0a135cU, 0x3ffe3ffeU);
     w32(0xfc0a132cU, 0x00000000U);
@@ -1324,6 +2097,7 @@ static int run_rdcw0(void) {
     dsb();
     w32(RDCW0_BASE, 3U);
     dsb();
+    w32(0xfc0a13dcU, 0U);
     w32(0xfc0a1310U, 1U);
     w32(0xfc0a1210U, 1U);
     dsb();
@@ -1403,12 +2177,7 @@ static void stock_trace_ports(uint32_t first, uint32_t count) {
     }
 }
 
-static int run_stock_trace(const char *path) {
-    stock_mem_fd = sys_call2(SYS_open, (uint32_t)(uintptr_t)"/dev/mem", 0x101000U);
-    if (stock_mem_fd < 0) {
-        die("trace open /dev/mem", stock_mem_fd);
-    }
-    stock_trace_word(TIMER_READ_PA);
+static void stock_trace_setup_still(void) {
     static const uint16_t imager_offsets[] = {
         0x11c, 0x120, 0x124, 0x128, 0x134, 0x138, 0x13c, 0x258, 0x25c,
         0x260, 0x264, 0x268, 0x26c, 0x270, 0x274, 0x278, 0x424,
@@ -1495,6 +2264,60 @@ static int run_stock_trace(const char *path) {
     for (uint32_t i = 0; i < (uint32_t)(sizeof(extra_trace_addrs) / sizeof(extra_trace_addrs[0])); ++i) {
         stock_trace_word(extra_trace_addrs[i]);
     }
+    /* MIF selectors, IIF timing, and the DFE output used by native still capture. */
+    static const uint16_t mif_offsets[] = {0x130, 0x138, 0x144, 0x148, 0x160};
+    for (uint32_t mif = 0xf3122000U; mif <= 0xf3123000U; mif += 0x1000U) {
+        for (uint32_t i = 0; i < sizeof(mif_offsets) / sizeof(mif_offsets[0]); ++i) {
+            stock_trace_word(mif + mif_offsets[i]);
+        }
+    }
+    static const uint32_t route_words[] = {
+        0xf3120074U, 0xf3120200U, 0xf3120210U, 0xf3120300U, 0xf3120310U,
+        0xf3120400U, 0xf3120410U,
+        DFE_LNKSGC_BOF, 0xfc0a7000U, 0xfc0a7044U, 0xfc0a7054U,
+        0xfc0a7064U, 0xfc0a7068U, 0xfc0a706cU, 0xfc02d000U,
+    };
+    for (uint32_t i = 0; i < sizeof(route_words) / sizeof(route_words[0]); ++i) {
+        stock_trace_word(route_words[i]);
+    }
+}
+
+static void stock_trace_setup_sysv(void) {
+    static const uint32_t addresses[] = {
+        0xf3400040U, 0xf3400044U, SYSV_MODE, 0xf3402014U, 0xf3402018U,
+        0xf340201cU, 0xf3402020U, 0xf3402028U, SYSV_PHASE_DELAY, SYSV_COUNTER_H, SYSV_COUNTER_V,
+        0xf3402100U, 0xf3402124U, 0xf3402128U, 0xf34021d4U, 0xf34021dcU,
+        SYNCSEQ_BASE, SYNCSEQ_ARB_CTRL, SYNCSEQ_AUX_EN,
+        0xfc080028U, 0xfc080030U, 0xfc080038U, 0xfc0800f4U, 0xfc08010cU,
+        0xfc0a0000U, 0xfc0a0108U, 0xfc0a1108U, 0xfc0a1110U, 0xfc0a1130U,
+        DFE_DRVSGC0_RUN_FLAG, DFE_PORT0_EN, DFE_PORT0_RUN,
+        CAMCORE_SYNC_ROUTE(ISP0_SYNC_BASE), CAMCORE_SYNC_ROUTE(SGC1_TOP_BASE),
+        SEQ_RUN, SEQ_RUN + 8U, SEQ_IRQ, SEQ_IRQ + 4U, SEQ_IRQ + 8U,
+        0xfc088340U, 0xfc088344U, 0xfc088348U, 0xfc08834cU, 0xfc088350U,
+        SLVSEC_PORT_LOCK(0U), SLVSEC_PORT_ERROR(0U), SYNCSEQ_ARB_MASK,
+        0xfc016fd0U, 0xfc016fd4U, 0xfc016fd8U, 0xfc016fdcU,
+        0xfc016fe0U, 0xfc016fe4U, 0xfc016fe8U, 0xfc016fecU,
+        0xfc016ff0U, 0xfc016ff4U,
+        0xfc0f00acU, 0xfc0a3210U, 0xfc0a1210U, 0xfc0a1218U, 0xfc0a1310U,
+        DFE_SIF0_EN, DFE_SIF2_CTRL, DFE_SIF2_CFG, DFE_SIF2_LANE_MAP, DFE_SIF2_TRIG,
+        DFE_PLL_RST_CTRL, DFE_PLL_SIF_CLK_EN, SLVSEC_TOP_CTRL, SLVSEC_PORT_START(0U),
+    };
+    for (uint32_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); ++i) {
+        stock_trace_word(addresses[i]);
+    }
+}
+
+static int run_stock_trace(const char *path, int sysv) {
+    stock_mem_fd = sys_call2(SYS_open, (uint32_t)(uintptr_t)"/dev/mem", 0x101000U);
+    if (stock_mem_fd < 0) {
+        die("trace open /dev/mem", stock_mem_fd);
+    }
+    stock_trace_word(TIMER_READ_PA);
+    if (sysv) {
+        stock_trace_setup_sysv();
+    } else {
+        stock_trace_setup_still();
+    }
     sys_call1(SYS_close, (uint32_t)stock_mem_fd);
 
     int32_t fd = sys_call3(SYS_open, (uint32_t)(uintptr_t)path,
@@ -1530,30 +2353,58 @@ static int run_stock_trace(const char *path) {
 
 int c_main(int argc, char **argv) {
     if (argc < 2) {
-        prints("usage: bayer_test check|full|still|rdcw0|stock-trace PATH\n");
+        prints("usage: bayer_test check|lease|full|full-rdcw0|full-rdcw0-packed|full-frame-sync|full-phase-delay|full-ifmt-probe|full-ifmt-frame|full-ifmt-iif|ifmt-monitor|still|rdcw0|stock-trace|sysv-trace PATH\n");
         return 1;
     }
     if (str_eq(argv[1], "stock-trace")) {
-        return argc == 3 ? run_stock_trace(argv[2]) : 1;
+        return argc == 3 ? run_stock_trace(argv[2], 0) : 1;
     }
+    if (str_eq(argv[1], "sysv-trace")) {
+        return argc == 3 ? run_stock_trace(argv[2], 1) : 1;
+    }
+    if (str_eq(argv[1], "lease") || str_eq(argv[1], "lease-still")) {
+        int allocated = open_capture_destination(0, str_eq(argv[1], "lease-still"));
+        int result = close_capture_destination();
+        return allocated ? result : 3;
+    }
+    int test_phase_delay = str_eq(argv[1], "full-phase-delay");
+    int frame_sync = test_phase_delay || str_eq(argv[1], "full-frame-sync");
+    enum ifmt_probe_mode ifmt_probe = IFMT_MONITOR;
+    if (str_eq(argv[1], "full-ifmt-probe")) {
+        ifmt_probe = IFMT_START_NOW;
+    } else if (str_eq(argv[1], "full-ifmt-frame")) {
+        ifmt_probe = IFMT_START_AT_FRAME;
+    } else if (str_eq(argv[1], "full-ifmt-iif")) {
+        ifmt_probe = IFMT_START_WITH_IIF;
+    }
+    int ifmt_monitor = str_eq(argv[1], "ifmt-monitor");
+    enum mode1_dma_route route = MODE1_ISP0;
+    if (str_eq(argv[1], "full-rdcw0")) {
+        route = MODE1_RDCW0;
+    } else if (str_eq(argv[1], "full-rdcw0-packed")) {
+        route = MODE1_RDCW0_PACKED;
+    }
+    int mode1 = route != MODE1_ISP0 || frame_sync || ifmt_probe ||
+                str_eq(argv[1], "full") || str_eq(argv[1], "full-sgc3");
+    int still_only = str_eq(argv[1], "still");
     int32_t fd = sys_call2(SYS_open, (uint32_t)(uintptr_t)"/dev/mem", O_RDWR_SYNC);
     if (fd < 0) {
         die("open /dev/mem", fd);
     }
-    init_regions(fd);
+    init_regions(fd, !mode1 && !ifmt_monitor && !still_only);
     sys_call1(SYS_close, (uint32_t)fd);
 
     if (str_eq(argv[1], "check")) {
         return run_check();
     }
-    if (str_eq(argv[1], "full")) {
-        return run_full(0);
+    if (ifmt_monitor) {
+        observe_ifmt_timing(IFMT_MONITOR);
+        return 0;
     }
-    if (str_eq(argv[1], "full-sgc3")) {
-        return run_full(0);
-    }
-    if (str_eq(argv[1], "still")) {
-        return run_full(1);
+    if (mode1 || still_only) {
+        int result = run_full(still_only, frame_sync, test_phase_delay, ifmt_probe, route);
+        int release_result = close_capture_destination();
+        return result ? result : release_result;
     }
     if (str_eq(argv[1], "rdcw0")) {
         return run_rdcw0();
@@ -1566,6 +2417,11 @@ int c_main(int argc, char **argv) {
     return 1;
 }
 
+#ifdef SENSER_DMM
+int main(int argc, char **argv) {
+    return c_main(argc, argv);
+}
+#else
 __attribute__((naked)) void _start(void) {
     __asm__ volatile(
         "ldr r0, [sp]\n"
@@ -1576,3 +2432,5 @@ __attribute__((naked)) void _start(void) {
         "svc #0\n"
     );
 }
+
+#endif

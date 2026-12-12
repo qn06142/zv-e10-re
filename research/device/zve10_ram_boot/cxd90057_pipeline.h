@@ -13,7 +13,7 @@ struct mode1_input_sample {
     uint32_t syncseq_count;
     uint32_t syncseq_timing;
     uint32_t sgc0_status;
-    uint32_t slvs_status;
+    uint32_t slvs_lock;
     uint32_t spi_irqs;
     uint32_t spi_timeouts;
 };
@@ -272,9 +272,7 @@ static void dfe_crg_and_pll_init(uint32_t freq_mhz) {
     slvs_phy_init();
     w32(DFE_PLL_AUX_EN, 1U);
 
-    /* FUN_63d272d4: DFE bridge (0xfc0a7000) & DfeTimer (0xfc098800). */
-    w32(DFE_PORT0_EN, 1U);
-    w32(DFE_PORT0_RUN, 1U);
+    /* FUN_63d272d4 resets and starts DfeTimer. */
     w32(DFE_TIMER_CTRL, 2U);
     w32(DFE_TIMER_CTRL, 1U);
     dsb();
@@ -373,7 +371,27 @@ static void camcore_sgc1_stop(void) {
     dsb();
 }
 
+/* IIF0 start/reset enable leaves FUN_63d0f33c and FUN_63d0f442. */
+static void camcore_iif0_set_aux_sgc_enable(uint32_t enable) {
+    w32(IIF0_SGC2_ENABLE, enable);
+    w32(IIF0_SGC3_ENABLE, enable);
+    dsb();
+}
+
 /* ---- ComboPHY, AFE, MPHY Lanes & SLVS-EC Receiver (FUN_637aeae0, FUN_637aebd0) ---- */
+
+static void dfe_sif0_init(void) {
+    /* FUN_637a0090 brackets configuration with SIF0 reset bit 12. */
+    w32(DFE_PLL_RST_CTRL, r32(DFE_PLL_RST_CTRL) | BIT(12));
+    dsb();
+    w32(DFE_SIF0_EN, 1U);
+    w32(DFE_PLL_SIF_CLK_EN, 1U);
+    w32(DFE_SIF2_TRIG, (r32(DFE_SIF2_TRIG) & ~(0x3fffU << 16)) | (32U << 16));
+    w32(DFE_PLL_RST_CTRL, r32(DFE_PLL_RST_CTRL) & ~BIT(14));
+    w32(DFE_PLL_RST_CTRL, r32(DFE_PLL_RST_CTRL) & ~BIT(12));
+    dsb();
+    w32(DFE_SIF3_EN, 0U);
+}
 
 static void slvs_pinmux_and_sif_pre_init(void) {
     dfe_irq_enable_channel(DFE_IRQ_CH_SYNCSEQ_SPI, 0U, 0);
@@ -657,6 +675,12 @@ static void dfe_sgc0_set_field(uint32_t addr, uint32_t field_mask, uint32_t shif
     w32(addr, (r32(addr) & ~(field_mask << shift)) | ((value & field_mask) << shift));
 }
 
+/* FUN_637a3f50 writes the request independently of the active status. */
+static void dfe_sgc0_set_start_request(uint32_t requested) {
+    dfe_sgc0_set_field(DFE_DRVSGC0_START_STAT, 1U, 0U, requested);
+    dsb();
+}
+
 static void dfe_drv_sgc0_configure_and_start(const struct sgc_timing_cfg *t, uint32_t trig_mode,
                                              uint32_t vd_num) {
     const uint32_t cycle_mask = (1U << 14) - 1U;
@@ -685,8 +709,7 @@ static void dfe_drv_sgc0_configure_and_start(const struct sgc_timing_cfg *t, uin
         w32(DFE_DRVSGC0_INT_TRIG, r32(DFE_DRVSGC0_INT_TRIG) | 1U);
     }
     dsb();
-    w32(DFE_DRVSGC0_START_STAT, r32(DFE_DRVSGC0_START_STAT) | 1U);
-    dsb();
+    dfe_sgc0_set_start_request(1U);
 }
 
 struct sgc0_counters {
@@ -718,28 +741,53 @@ static void dfe_isp_sync_enable(void) {
     w32(CAMCORE_CLK_EN(ISP0_SYNC_BASE), r32(CAMCORE_CLK_EN(ISP0_SYNC_BASE)) | 0x00003f40U);
     w32(CAMCORE_RST_REL(ISP0_SYNC_BASE), r32(CAMCORE_RST_REL(ISP0_SYNC_BASE)) | 0x00003f40U);
     w32(CAMCORE_RST_CLR(ISP0_SYNC_BASE), 0x0000000cU);
+    w32(ISP0_SYNC_BASE + 0x10U, 0x00000003U);
+    w32(ISP0_SYNC_BASE + 0x14U, 0x00000003U);
     w32(CAMCORE_ISP_AUX_EN(ISP0_SYNC_BASE), 0x0c000000U);
+    w32(0xf2a01140U, 11U);
+    w32(0xf2a01030U, 1U);
+    for (uint32_t i = 0U; i < 10000U && (r32(0xf2a01030U) & 1U) != 0U; ++i) {
+    }
+    w32(0xf3002008U, 0x00111111U);
 
-    w32(CAMCORE_CLK_EN(SGC1_TOP_BASE), r32(CAMCORE_CLK_EN(SGC1_TOP_BASE)) | 0x00000006U);
-    w32(CAMCORE_RST_REL(SGC1_TOP_BASE), r32(CAMCORE_RST_REL(SGC1_TOP_BASE)) | 0x00000006U);
-    w32(CAMCORE_RST_CLR(SGC1_TOP_BASE), 0x00000002U);
+    w32(CAMCORE_CLK_EN(SGC1_TOP_BASE), r32(CAMCORE_CLK_EN(SGC1_TOP_BASE)) | 0x00000007U);
+    w32(CAMCORE_RST_REL(SGC1_TOP_BASE), r32(CAMCORE_RST_REL(SGC1_TOP_BASE)) | 0x00000007U);
+    w32(CAMCORE_RST_CLR(SGC1_TOP_BASE), 0x00000003U);
+    w32(SGC1_TOP_BASE + 0x10U, 0x00000001U);
+    w32(SGC1_TOP_BASE + 0x14U, 0x00000001U);
+    w32(SGC1_TOP_BASE + 0x74U, 0xff000300U);
+    w32(SGC1_TOP_BASE + 0x100U, 2U);
+    w32(SGC1_TOP_BASE + 0x110U, 15U);
+    w32(SGC1_TOP_BASE + 0x120U, 31U);
+    w32(IIF0_SGC2_ENABLE, 1U);
+    w32(IIF0_SGC3_ENABLE, 1U);
     dsb();
 }
 
-static void dfe_crossbar_route_ifmt_to_rdcw0(void) {
+static void dfe_crossbar_route_mode1(int direct_raw) {
     for (uint32_t i = 0U; i < 7U; ++i) {
         w32(DFE_TOP_XBAR_IN(i), 0U);
     }
     for (uint32_t i = 0U; i < 8U; ++i) {
         w32(DFE_TOP_XBAR_OUT(i), 0U);
     }
-    /* Native Mode-1 RAW resource 0x2f: route Ifmt source 0x03 -> RdcW0 dest 0x1c. */
-    w32(DFE_TOP_XBAR_IN(1U), 0x40000000U);
-    w32(DFE_TOP_XBAR_OUT(4U), 0x00010000U);
+    if (direct_raw) {
+        /* Native resource 0x2f: Ifmt source 0x03 -> RdcW0 destination 0x1c. */
+        w32(DFE_TOP_XBAR_IN(1U), 0x40000000U);
+        w32(DFE_TOP_XBAR_OUT(4U), 0x00010000U);
+    } else {
+        /* Resource 0x36: Ifmt0 -> Ofmt0 -> Mwrap(0,0). */
+        w32(DFE_TOP_XBAR_IN(0U), 0x02000000U);
+        w32(DFE_TOP_XBAR_OUT(2U), 0x00020000U);
+    }
     dsb();
 }
 
 static void dfe_ifmt_configure_mode1(void) {
+    /* Ifmt_LnkSgc::Acquire (FUN_63d23e0e) enables the block and clears bof. */
+    w32(DFE_LNKSGC_BASE, 1U);
+    w32(DFE_LNKSGC_BOF, 0U);
+    dsb();
     /* Ifmt_RcvSgc (0xfc0a1200) */
     for (uint32_t off = 0x30U; off <= 0x3cU; off += 4U) {
         w32(DFE_RCVSGC_BASE + off, SGC_INACTIVE_MARK);
@@ -778,7 +826,7 @@ static void dfe_ifmt_configure_mode1(void) {
     }
     w32(DFE_LNKSGC_BASE + 0x04U, 0U);
     w32(DFE_LNKSGC_BASE + 0x08U, 0U);
-    w32(DFE_LNKSGC_BASE + 0x0cU, 3U);
+    dfe_sgc0_set_field(DFE_LNKSGC_DPATH, 0xfU, 0U, 3U);
     w32(DFE_LNKSGC_BASE + 0x20U, 0x064b027bU);
     w32(DFE_LNKSGC_BASE + 0x24U, 0x0000064bU);
     w32(DFE_LNKSGC_BASE + 0x2cU, 0U);
@@ -811,7 +859,6 @@ static void dfe_ifmt_configure_mode1(void) {
     w32(DFE_LNKSGC_BASE + 0xe4U, SGC_INACTIVE_MARK);
     w32(DFE_LNKSGC_BASE + 0xe8U, 0U);
     w32(DFE_LNKSGC_BASE + 0xecU, 0U);
-    w32(DFE_LNKSGC_BASE + 0x00U, 1U);
 
     /* Ifmt_Win (0xfc0a1c00) active crop & OB window */
     w32(DFE_IFMT_WIN_BASE + 0x00U, 0x00003fffU);
@@ -840,23 +887,53 @@ static void dfe_ifmt_configure_mode1(void) {
     w32(DFE_IFMT_WIN_BASE + 0x74U, 0x0263001cU);
     w32(DFE_IFMT_WIN_BASE + 0x78U, 0x01fa0004U);
     w32(DFE_IFMT_WIN_BASE + 0x7cU, 0U);
+    w32(0xfc0a3300U, 0U);
+    dsb();
+}
+
+static void dfe_rdcw0_disable_formatter(void) {
+    /* Native formatter stop slot 0x63d252a2 applies format zero. */
+    w32(DFE_RDC_BYPASS0_EN, 1U);
+    w32(DFE_RDC_BYPASS1_EN, 1U);
+    w32(DFE_RDC_OUT_EN, 1U);
+    w32(DFE_TOP_ERR_CTRL, 0x1c0U);
+    w32(DFE_TOP_ERR_MASK_CLR, 0x1c0U);
     dsb();
 }
 
 static void dfe_rdcw0_configure_and_start(uint32_t dst_pa, uint32_t width, uint32_t height,
-                                          uint32_t stride_px) {
-    /* Soft-reset AIF & RDC bypass */
-    w32(DFE_AIF_TOP_RESET, 4U);
-    w32(DFE_AIF_TOP_RESET, 2U);
+                                          uint32_t stride_px, int packed) {
+    /* Native AIF and formatter acquisition (0x63d2615c, 0x63d258bc). */
+    w32(DFE_AIF_TOP_RESET, BIT(2));
+    w32(DFE_AIF_TOP_RESET, BIT(1));
     w32(DFE_RDC_BYPASS0, 0x100U);
-    w32(DFE_RDC_BYPASS0_EN, 1U);
-    w32(DFE_RDC_BYPASS1_EN, 1U);
-    w32(DFE_RDC_OUT_EN, 1U);
-    w32(DFE_RDC_CTL, 0U);
+
+    /* Native formatter setup at 0x637a32bc. Encoding 3 requires complete
+     * 16-pixel blocks, each occupying 24 bytes in the DMA descriptor. */
+    if (packed) {
+        w32(DFE_RDC_BYPASS0_EN, 1U);
+        w32(DFE_RDC_BYPASS1_EN, 1U);
+        w32(DFE_TOP_ERR_CTRL, 0xc0U);
+        w32(DFE_TOP_ERR_MASK_CLR, 0xc0U);
+        w32(DFE_TOP_ERR_MASK_SET, 0x100U);
+        w32(DFE_TOP_ERR_CTRL - 4U, 0x100U);
+        w32(DFE_RDC_OUT_EN, 0U);
+        w32(DFE_RDC_CTL, (r32(DFE_RDC_CTL) & ~3U) | 3U);
+        w32(DFE_RDC_OUT_EN + 0x0cU, 1U);
+        w32(DFE_RDC_OUT_EN + 0x10U, ((width / 16U - 1U) << 16) | (height - 1U));
+    } else {
+        dfe_rdcw0_disable_formatter();
+        w32(DFE_TOP_ERR_MASK_CLR + 0x04U, 0x1c0U);
+        w32(DFE_TOP_ERR_MASK_SET + 0x04U, 0x1c0U);
+        w32(DFE_RDC_CTL, r32(DFE_RDC_CTL) & ~3U);
+    }
+
+    uint32_t line_bytes = packed ? (width / 16U) * 24U : width * 2U;
+    uint32_t stride_bytes = packed ? (stride_px / 16U) * 24U : stride_px * 2U;
 
     w32(DFE_RDCW0_ADDR, dst_pa);
-    w32(DFE_RDCW0_LINE_BYTES, width * 2U);
-    w32(DFE_RDCW0_LINE_GAP, (stride_px - width) * 2U);
+    w32(DFE_RDCW0_LINE_BYTES, line_bytes);
+    w32(DFE_RDCW0_LINE_GAP, stride_bytes - line_bytes);
     w32(DFE_RDCW0_BASE + 0x30U, 0U);
     w32(DFE_RDCW0_BASE + 0x38U, 0U);
     w32(DFE_RDCW0_BASE + 0x40U, 0U);
@@ -865,26 +942,102 @@ static void dfe_rdcw0_configure_and_start(uint32_t dst_pa, uint32_t width, uint3
     w32(DFE_RDCW0_BASE + 0x3cU, 0U);
     w32(DFE_RDCW0_BASE + 0x44U, 0U);
     w32(DFE_RDCW0_BASE + 0x50U, 0U);
-    w32(DFE_RDCW0_STATUS, 0U);
-    w32(DFE_RDCW0_CTL, 2U);
+    /* Clear the pending request and select channel mode 1 (0x63d263b0). */
+    w32(DFE_RDCW0_STATUS, r32(DFE_RDCW0_STATUS) & ~BIT(0));
+    w32(DFE_RDCW0_CTL, (r32(DFE_RDCW0_CTL) & ~(BIT(1) | BIT(2))) | BIT(1));
+    w32(DFE_RDCW0_CTL, r32(DFE_RDCW0_CTL) & ~BIT(4));
     w32(DFE_RDCW0_BASE + 0x78U, 0U);
     w32(DFE_RDCW0_BASE + 0x74U, 0U);
 
-    w32(DFE_AIF_TOP_EN, 4U);
-    w32(DFE_RDCW0_CTL, 3U);
+    /* AIF top +0x04 reports command status. Arm via the channel control. */
+    w32(DFE_RDCW0_CTL, r32(DFE_RDCW0_CTL) | BIT(0));
     dsb();
 }
 
 #define DFE_MODE1_CORE_BITS (DFE_CORE_BIT_IFMT | DFE_CORE_BIT_SIF | DFE_CORE_BIT_RDC | DFE_CORE_BIT_AIF)
 
-static void dfe_top_enable_and_route_mode1(uint32_t dst_pa, uint32_t width, uint32_t height,
-                                           uint32_t stride_px, uint32_t *out_timer_gate) {
+static uint32_t dfe_ifmt_read_frame_count(void) {
+    dfe_sgc0_set_field(DFE_RCVSGC_FRAME_LATCH, 1U, 0U, 1U);
+    dsb();
+    dfe_sgc0_set_field(DFE_RCVSGC_FRAME_LATCH, 1U, 0U, 0U);
+    dsb();
+    return r32(DFE_RCVSGC_FRAME_COUNT) & UINT8_MAX;
+}
+
+static uint32_t dfe_ifmt_read_hv_count(void) {
+    w32(DFE_RCVSGC_HV_LATCH, 1U);
+    (void)r32(DFE_RCVSGC_HV_COUNT);
+    w32(DFE_RCVSGC_HV_LATCH, 1U);
+    return r32(DFE_RCVSGC_HV_COUNT);
+}
+
+static void dfe_mwrap_configure_mode1(void) {
+    /* Resource 0x36 acquire: Ofmt0 + Mwrap(0,0) bridges and enables. */
+    w32(DFE_TOP_BRIDGE_SET, 0x00000001U);
+    w32(0xfc0ad600U, 0x00000001U);
+    w32(0xfc0ad64cU, 0x00000000U);
+    w32(DFE_TOP_BRIDGE_SET, 0x00000010U);
+    w32(0xfc0a7000U, 0x00000001U);
+    dsb();
+
+    /* Ofmt0 (0xfc0ad600) + 0xfc0ad000/d300 */
+    w32(0xfc0ad604U, 0x00000001U);
+    w32(0xfc0ad608U, 0x00000000U);
+    w32(0xfc0ad620U, 0x01fc0263U);
+    w32(0xfc0ad628U, 0x00000000U);
+    w32(0xfc0ad62cU, 0x01fb0263U);
+    w32(0xfc0ad638U, 0x00000000U);
+    w32(0xfc0ad63cU, 0x3ffe025aU);
+    w32(0xfc0ad648U, 0x00010000U);
+    w32(0xfc0ad650U, 0x00000000U);
+    w32(0xfc0ad654U, 0x00010000U);
+    w32(0xfc0ad000U, 0x00000001U);
+    w32(0xfc0ad004U, 0x00000000U);
+    w32(0xfc0ad008U, 0x00000000U);
+    w32(0xfc0ad00cU, 0x00055555U);
+    w32(0xfc0ad010U, 0x00010000U);
+    w32(0xfc0ad018U, 0x00000000U);
+    w32(0xfc0ad300U, 0x00000000U);
+    w32(0xfc0ad30cU, 0x00000000U);
+    w32(0xfc0ad314U, 0x00012275U);
+
+    /* Ofmt_Mwrap (0xfc0a7000) */
+    w32(0xfc0a7008U, 0x00000000U);
+    w32(0xfc0a700cU, 0x00000000U);
+    w32(0xfc0a7014U, 0x00000003U);
+    w32(0xfc0a7018U, 0x000909c8U);
+    w32(0xfc0a701cU, 0x000001fcU);
+    w32(0xfc0a7020U, 0x00000000U);
+    w32(0xfc0a7024U, 0x00000000U);
+    w32(0xfc0a702cU, 0x00000000U);
+    w32(0xfc0a7060U, 0x00000000U);
+    w32(0xfc0a7064U, 0x0000002cU);
+    w32(0xfc0a7068U, 0x000007f0U);
+    w32(0xfc0a706cU, 0x00000000U);
+    w32(0xfc0a7070U, 0x00000001U);
+    w32(0xfc0a7074U, 0x00000000U);
+    w32(0xfc0a70c0U, 0x00000000U);
+    w32(0xfc0a70c4U, 0x00000000U);
+    w32(0xfc0a70c8U, 0x00000000U);
+    w32(0xfc0ad0d0U, 0x00000000U);
+    w32(0xfc0ad0d4U, 0x00000000U);
+    w32(0xfc0ad0d8U, 0x00000000U);
+    w32(0xfc0ad0dcU, 0x00000000U);
+    w32(0xfc0a70e0U, 0x00000000U);
+    w32(0xfc0a70e4U, 0x00000000U);
+    w32(0xfc0a70e8U, 0x00000000U);
+    w32(0xfc0a70ecU, 0x00000000U);
+    w32(0xfc0ad61cU, 0x00000000U);
+    dsb();
+}
+
+static void dfe_top_enable_and_route_mode1(uint32_t *out_timer_gate, int direct_raw) {
     dfe_isp_sync_enable();
 
-    w32(DFE_TOP_CORE_EN_SET, DFE_MODE1_CORE_BITS);
-    dsb();
-    w32(DFE_TOP_BRIDGE_SET, BIT(0));
-    w32(DFE_TOP_BRIDGE_SET, BIT(4));
+    w32(DFE_TOP_CORE_EN_SET, DFE_MODE1_CORE_BITS | (direct_raw ? (BIT(19) | BIT(24)) : 0U));
+    if (direct_raw) {
+        w32(0xfc0a0108U, 1U);
+    }
     dsb();
 
     uint32_t gate = DFE_TIMER_GATE_BITS & ~r32(DFE_TIMER_GATE_SET);
@@ -895,22 +1048,24 @@ static void dfe_top_enable_and_route_mode1(uint32_t dst_pa, uint32_t width, uint
     w32(DFE_TIMER_AUX_EN, 1U);
 
     w32(DFE_TOP_ERR_MASK_SET, 0x0000ffffU);
-    /* FUN_637a0090 brackets configuration with SIF0 reset bit 12. */
-    w32(DFE_PLL_RST_CTRL, r32(DFE_PLL_RST_CTRL) | BIT(12));
-    dsb();
-    w32(DFE_SIF0_EN, 1U);
-    w32(DFE_PLL_SIF_CLK_EN, 1U);
-    w32(DFE_SIF2_TRIG, 0x00200000U);
-    w32(DFE_PLL_RST_CTRL, r32(DFE_PLL_RST_CTRL) & ~BIT(14));
-    w32(DFE_PLL_RST_CTRL, r32(DFE_PLL_RST_CTRL) & ~BIT(12));
-    dsb();
-    w32(DFE_SIF3_EN, 0U);
-
-    dfe_crossbar_route_ifmt_to_rdcw0();
+    dfe_crossbar_route_mode1(direct_raw);
     dfe_ifmt_configure_mode1();
-    dfe_rdcw0_configure_and_start(dst_pa, width, height, stride_px);
+    if (direct_raw) {
+        /* Mode 1 resource 0x2f leaves these windows inactive and uses
+         * the link timing set by dfe_ifmt_configure_mode1 (0x06720000). */
+        w32(DFE_LNKSGC_BASE + 0x58U, SGC_INACTIVE_MARK);
+        w32(DFE_LNKSGC_BASE + 0x5cU, SGC_INACTIVE_MARK);
+    } else {
+        dfe_mwrap_configure_mode1();
+    }
+    dsb();
+}
 
-    w32(DFE_FOPD_EN, 1U);
+static void dfe_ifmt_start_mode1(int direct_raw) {
+    w32(DFE_LNKSGC_BOF, 0U);
+    if (!direct_raw) {
+        w32(0xfc0ad610U, 1U);
+    }
     w32(DFE_LNKSGC_BASE + 0x10U, 1U);
     w32(DFE_RCVSGC_BASE + 0x10U, 1U);
     dsb();
@@ -924,6 +1079,10 @@ static void dfe_top_disable(uint32_t timer_gate) {
     w32(DFE_LNKSGC_BASE + 0x10U, 0U);
     w32(DFE_RCVSGC_BASE + 0x00U, 0U);
     w32(DFE_LNKSGC_BASE + 0x00U, 0U);
+    w32(0xfc0ad610U, 0U);
+    w32(0xfc0ad600U, 0U);
+    w32(0xfc0a7000U, 0U);
+    w32(0xfc0a0204U, 0x00000011U);
     w32(DFE_FOPD_EN, 0U);
     w32(DFE_ZPD_SGC_BASE + 0x10U, 0U);
     w32(DFE_ZPD_SGC_BASE + 0x00U, 0U);
@@ -932,8 +1091,8 @@ static void dfe_top_disable(uint32_t timer_gate) {
     if (timer_gate != 0U) {
         w32(DFE_TIMER_GATE_CLR, timer_gate);
     }
-    w32(DFE_TOP_BRIDGE_CLR, BIT(4) | BIT(0));
-    w32(DFE_TOP_CORE_EN_CLR, DFE_MODE1_CORE_BITS);
+    w32(0xfc0a0108U, 0U);
+    w32(DFE_TOP_CORE_EN_CLR, DFE_MODE1_CORE_BITS | BIT(19) | BIT(24));
     w32(DFE_TOP_CORE_EN_SET, 0x00000160U);
     camcore_set_sync_route(ISP0_SYNC_BASE, 0U, 1U, 1U);
     camcore_set_sync_route(SGC1_TOP_BASE, 0U, 1U, 1U);

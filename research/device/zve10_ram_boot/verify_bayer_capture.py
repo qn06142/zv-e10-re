@@ -82,6 +82,7 @@ def main():
         (0xF3120000, 0x1000),
         (0xF3122000, 0x2000),
         (ISP0 & ~0xFFF, 0x1000),
+        (0xF3402000, 0x1000),
         (0xF3440000, 0x7000),
         (0xF0000000, 0x1000),
         (0xF0010000, 0x1000),
@@ -128,6 +129,10 @@ def main():
         "seq_bursts": [],
         "seq_run_modes": [],
         "current_burst": [],
+        "seq_pending": False,
+        "sgc0_requests": [],
+        "internal_triggers": 0,
+        "sysv_reads": 0,
         "armed": 0,
         "triggered": 0,
         "dma_start_flip": None,
@@ -153,6 +158,11 @@ def main():
         if address == 0xF240310C:
             state["tick"] += 35000
             uc.mem_write(address, struct.pack("<I", state["tick"]))
+        elif address == 0xFC088F04:
+            uc.mem_write(address, struct.pack("<I", int(state["seq_pending"])))
+        elif address in (0xF3402094, 0xF3402098):
+            state["sysv_reads"] += 1
+            uc.mem_write(address, struct.pack("<I", state["tick"] // 1000))
         elif address == 0xF80027BC:
             uc.mem_write(address, struct.pack("<I", 0))
         elif address in (adc0_base + 0x10, adc1_base + 0x10):
@@ -188,6 +198,7 @@ def main():
                 uc.mem_write(address, struct.pack("<I", cur & ~0x80000000))
 
     def on_write(uc, _access, address, _size, value, _ud):
+        assert not 0xF3402000 <= address < 0xF3403000, "SYSV must stay read-only"
         if address == adc1_base + 4 and value == 1:
             selected, = struct.unpack("<H", uc.mem_read(adc1_base, 2))
             adc_started[1] = (state["flips"], state["tick"], selected.bit_length() - 1)
@@ -202,6 +213,16 @@ def main():
             state["seq_bursts"].append(bytes(state["current_burst"]))
             state["seq_run_modes"].append(value)
             state["current_burst"].clear()
+        elif address == 0xFC088E08 and value == 1:
+            state["seq_pending"] = True
+        elif address == 0xFC088F04 and value & 1:
+            state["seq_pending"] = False
+        elif address == 0xFC0A1108 and value & 1:
+            state["internal_triggers"] += 1
+        elif address == 0xFC0A1110 and value & 1:
+            assert state["armed"] >= 1 and state["triggered"] >= 1
+            assert state["seq_run_modes"][-1] == 0
+            state["sgc0_requests"].append(state["tick"])
         elif address == ISP0 and value == 3:
             assert state["armed"] == state["triggered"]
             assert state["dma_start_flip"] is None
@@ -248,8 +269,11 @@ def main():
     assert struct.unpack("<I", cpu.mem_read(arena + 0x7000 + 28, 4))[0] == PROBE_OK
     assert len(state["power_writes"]) >= 20, len(state["power_writes"])
     assert (0xFC02A0D0, 0xAAAAAA) in state["power_writes"]
+    assert state["sysv_reads"] >= 4
     if args.no_dma:
         assert state["armed"] == state["triggered"] == 1
+        assert state["internal_triggers"] == 1 and len(state["sgc0_requests"]) == 2
+        assert state["sgc0_requests"][1] - state["sgc0_requests"][0] >= 400000
         assert state["timeout_snapshot"] == 3
         assert struct.unpack("<I", cpu.mem_read(ISP0, 4)) == (2,)
         assert state["returned_to_status"]
@@ -257,6 +281,7 @@ def main():
         return
 
     assert state["armed"] == state["triggered"] >= 3
+    assert state["internal_triggers"] == 0 and len(state["sgc0_requests"]) == 1
     bursts = state["seq_bursts"]
     assert [len(b) for b in bursts] == [37, 37, 25, 169] + [251, 45, 124] * state["armed"]
     assert bursts[4:] == bursts[4:7] * state["armed"]
@@ -278,7 +303,7 @@ def main():
     assert struct.unpack("<I", cpu.mem_read(0xFC0A1120, 4))[0] == 0x04EB1033
     assert struct.unpack("<I", cpu.mem_read(0xFC0A114C, 4))[0] == 4
     assert struct.unpack("<I", cpu.mem_read(0xFC0A1150, 4))[0] == 0x00250005
-    assert struct.unpack("<I", cpu.mem_read(0xFC0A1110, 4))[0] == 1
+    assert struct.unpack("<I", cpu.mem_read(0xFC0A1110, 4))[0] == 0
     assert struct.unpack("<I", cpu.mem_read(0xFC080020, 4))[0] == 0x00FFFFF0
     assert struct.unpack("<I", cpu.mem_read(0xFC0F0000, 4))[0] == 0x0103FFFF
     assert struct.unpack("<I", cpu.mem_read(0xFC0F0050, 4))[0] == 1

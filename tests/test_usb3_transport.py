@@ -49,6 +49,7 @@ class TestUsb3SuperSpeedTransport(unittest.TestCase):
         self.assertEqual(uinfo.get("ep_address"), "0x81")
         self.assertEqual(uinfo.get("ep_attributes"), "0x2")
         self.assertEqual(uinfo.get("ep_wMaxPacketSize"), 1024)
+        self.assertEqual(uinfo.get("ep_bMaxBurst"), 0)
         self.assertEqual(uinfo.get("vs_wTotalLength"), 61)
 
     def test_bandwidth_budget_24fps_feasibility(self):
