@@ -59,6 +59,22 @@ def check_disasm(elf_path: Path, *, check_helpers: bool = True) -> None:
             raise SystemExit(f"NEON instruction in {elf_path}: {line}")
 
 
+def build_core(out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    objects = []
+    for name in ("core", "registered_frame"):
+        obj = out_dir / (name + ".o")
+        run([str(GCC), *COMMON_THUMB, "-fpie", "-fvisibility=hidden", "-c",
+             str(HERE / (name + ".c")), "-o", str(obj)])
+        check_no_abs_relocs(obj)
+        objects.append(str(obj))
+    elf = out_dir / "core.elf"
+    run([str(LD), "--build-id=none", "-T", str(HERE / "core.ld"), *objects,
+         "-o", str(elf), libgcc_thumb()])
+    check_disasm(elf)
+    return elf
+
+
 def build_zve10(out_dir: Path = DEFAULT_OUT) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     shim_ld = HERE / "shim.ld"
@@ -76,13 +92,8 @@ def build_zve10(out_dir: Path = DEFAULT_OUT) -> Path:
          str(HERE / "shim.c"), str(HERE / "mlv2_trampoline.S"), "-o", str(out_dir / "shim-reloc.elf")])
 
     # 2. Core (PIE, zero absolute/GOT relocs)
-    run([str(GCC), *COMMON_THUMB, "-fpie", "-fvisibility=hidden", "-c", str(HERE / "core.c"), "-o", str(out_dir / "core.o")])
-    check_no_abs_relocs(out_dir / "core.o")
-    run([str(LD), "--build-id=none", "-T", str(HERE / "core.ld"), str(out_dir / "core.o"),
-         "-o", str(out_dir / "core.elf"), libgcc_thumb()])
-
+    build_core(out_dir)
     check_disasm(out_dir / "shim.elf")
-    check_disasm(out_dir / "core.elf")
 
     # 3. Package shim.bin, core.bin, mlv2.req, build.json
     env = os.environ.copy()

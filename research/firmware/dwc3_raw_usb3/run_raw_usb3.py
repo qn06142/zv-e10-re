@@ -1,4 +1,5 @@
-"""Upload raw_usb3.ko to /tmp on live ZV-E10, switch gadget in RAM, and run WinUSB bench."""
+"""Upload raw_usb3 kernel module to RAM (/tmp_bt) on live ZV-E10, switch gadget, and run host bench or composite stage."""
+import argparse
 import re
 import subprocess
 import sys
@@ -33,11 +34,29 @@ def pump(raw, seconds=2.0, quiet_after=0.3, marker=None):
 
 
 def main():
-    ko_path = Path(__file__).resolve().parent / "raw_usb3.ko"
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--composite", action="store_true",
+                        help="Deploy raw_usb3_composite.ko to /tmp_bt, create /tmp_bt/raw_usb3 node, and keep Sony MSC/PC Remote active")
+    mode.add_argument("--capture-only", action="store_true",
+                      help="Deploy raw_usb3_capture.ko for RAW USB Only without benchmark buffers")
+    args = parser.parse_args()
+
+    composite = args.composite or args.capture_only
+    if args.capture_only:
+        ko_name = "raw_usb3_capture.ko"
+    elif composite:
+        ko_name = "raw_usb3_composite.ko"
+    else:
+        ko_name = "raw_usb3.ko"
+    ko_path = Path(__file__).resolve().parent / ko_name
     ko_bytes = ko_path.read_bytes()
-    print(f"Uploading {ko_path.name} ({len(ko_bytes)} bytes) to /tmp/raw_usb3.ko...")
+    remote_ko = "/tmp_bt/raw_usb3.ko"
+    print(f"Uploading {ko_path.name} ({len(ko_bytes)} bytes) to {remote_ko}...")
+    completed = [False]
 
     def complete(dev):
+        completed[0] = True
         SenserPlatformBackend(dev).start()
         raw = dev.dev
         print("Connected to Senser device.")
@@ -45,9 +64,20 @@ def main():
         dev.setTerminalEnable(True)
         pump(raw, 1.5)
         try:
-            dev.writeFile("/tmp/raw_usb3.ko", ko_bytes)
-            print("Uploaded /tmp/raw_usb3.ko; running insmod...")
-            raw.writeTerminal(b"dmesg | grep raw_usb3; rmmod raw_usb3 2>/dev/null; rmmod raw_uvc 2>/dev/null; insmod /tmp/raw_usb3.ko 2>&1; echo INSMOD_RC $?\n")
+            dev.writeFile(remote_ko, ko_bytes)
+            print(f"Uploaded {remote_ko}; running insmod...")
+            cmd = (
+                f"rmmod raw_usb3 2>/dev/null; rmmod raw_uvc 2>/dev/null; "
+                f"insmod {remote_ko} 2>&1; rc=$?; "
+                f"if [ $rc -eq 0 ] && [ -r /sys/class/misc/raw_usb3/dev ]; then "
+                f"  IFS=: read MAJ MIN < /sys/class/misc/raw_usb3/dev; "
+                f"  /bin/busybox rm -f /tmp_bt/raw_usb3; "
+                f"  /bin/busybox mknod /tmp_bt/raw_usb3 c $MAJ $MIN; "
+                f"  /bin/busybox ls -l /tmp_bt/raw_usb3; "
+                f"fi; "
+            )
+            cmd += "echo INSMOD_RC $rc\n"
+            raw.writeTerminal(cmd.encode("ascii"))
             out = pump(raw, 5.0, marker="INSMOD_RC")
             if out.strip():
                 print("Shell:", out.strip())
@@ -58,9 +88,16 @@ def main():
                 dev.setTerminalEnable(False)
             except Exception:
                 pass
-        print("Waiting for VID_1209&PID_5A30...")
+        if not composite:
+            print("Waiting for VID_1209&PID_5A30...")
 
     senserShellCommand(complete=complete)
+    if not completed[0]:
+        raise SystemExit("No Senser-capable Sony camera found in Mass Storage mode.")
+
+    if composite:
+        print("Composite RAW USB3 backend loaded in /tmp_bt. Next stage mlv2 (/tmp_bt) and switch USB Connection to PC Remote.")
+        return
 
     bench = Path(__file__).resolve().parent / "host_winusb_bench.py"
     rc = subprocess.call([sys.executable, str(bench), "3", "20"])

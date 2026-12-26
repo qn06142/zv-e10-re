@@ -59,10 +59,10 @@ static int status_enter(const struct zvrt_handoff *handoff) {
 }
 static enum os_tick_result status_tick(uint32_t keys_pressed, uint16_t *fb) {
     if (keys_pressed & (ZVRT_KEY_UP | ZVRT_KEY_LEFT)) {
-        menu_sel = (menu_sel == 0U) ? 3U : (menu_sel - 1U);
+        menu_sel = (menu_sel == 0U) ? 4U : (menu_sel - 1U);
     }
     if (keys_pressed & (ZVRT_KEY_DOWN | ZVRT_KEY_RIGHT)) {
-        menu_sel = (menu_sel == 3U) ? 0U : (menu_sel + 1U);
+        menu_sel = (menu_sel == 4U) ? 0U : (menu_sel + 1U);
     }
     zvrt_fill_rect(fb, 0, 0, ZVRT_WIDTH, ZVRT_HEIGHT, 0x002FU);
     zvrt_fill_rect(fb, 0, 0, ZVRT_WIDTH, 64U, 0x124FU);
@@ -75,8 +75,10 @@ static enum os_tick_result status_tick(uint32_t keys_pressed, uint16_t *fb) {
                    (menu_sel == 2U) ? 0xFF0FU : 0xCCCFU, 0U, 2U);
     zvrt_draw_text(fb, 32U, 184U, (menu_sel == 3U) ? "> 4. Bayer Probe" : "  4. Bayer Probe",
                    (menu_sel == 3U) ? 0xFF0FU : 0xCCCFU, 0U, 2U);
-    zvrt_draw_text(fb, 32U, 228U, "ARROWS: Select  OK: Launch", 0x0FFFU, 0U, 2U);
-    zvrt_draw_text(fb, 32U, 256U, "DELETE: Exit mode", 0x0FFFU, 0U, 2U);
+    zvrt_draw_text(fb, 32U, 212U, (menu_sel == 4U) ? "> 5. AIF3 RAW to RAM" : "  5. AIF3 RAW to RAM",
+                   (menu_sel == 4U) ? 0xFF0FU : 0xCCCFU, 0U, 2U);
+    zvrt_draw_text(fb, 32U, 242U, "ARROWS: Select  OK: Launch", 0x0FFFU, 0U, 2U);
+    zvrt_draw_text(fb, 32U, 268U, "DELETE: Exit mode", 0x0FFFU, 0U, 2U);
     draw_input_diag(fb, 300U);
     if (keys_pressed & ZVRT_KEY_OK) {
         if (menu_sel == 0U) {
@@ -91,8 +93,8 @@ static enum os_tick_result status_tick(uint32_t keys_pressed, uint16_t *fb) {
             next_mode_idx = 3U;
             return OS_TICK_EXIT;
         }
-        if (menu_sel == 3U) {
-            next_mode_idx = 4U;
+        if (menu_sel == 3U || menu_sel == 4U) {
+            next_mode_idx = menu_sel + 1U;
             return OS_TICK_EXIT;
         }
     }
@@ -500,12 +502,15 @@ static const struct os_mode mode_bayer_probe = {
     bayer_probe_exit,
 };
 
+#include "zvos_raw.h"
+
 static const struct os_mode *const modes[] = {
     &mode_status,
     &mode_fire,
     &mode_bad_apple,
     &mode_bayer,
     &mode_bayer_probe,
+    &mode_raw,
 };
 
 void rtos_main(struct zvrt_handoff *handoff) {

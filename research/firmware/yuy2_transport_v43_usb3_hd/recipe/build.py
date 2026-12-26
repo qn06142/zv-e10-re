@@ -8,6 +8,7 @@ import argparse
 
 ap=argparse.ArgumentParser(description=__doc__)
 ap.add_argument('--repo',type=Path,required=True)
+ap.add_argument('--telemetry', action='store_true', help='Reserve final YUY2 row for LiRo profiles')
 ap.add_argument('--output',type=Path,required=True)
 ap.add_argument('--streaming-image',type=Path,required=True)
 ap.add_argument('--kernel', type=Path,
@@ -60,6 +61,8 @@ if kernel_input != kernel_output:
 (OUT/'yuy2_640.c').write_text(source)
 common=['-mcpu=cortex-a5','-marm','-mfpu=vfpv4-d16','-fno-tree-vectorize','-fno-tree-slp-vectorize','-mfloat-abi=soft','-O2','-fno-builtin','-fno-stack-protector','-fstack-usage','-nostdlib',f'-L{ROOT}/.local/build_sysroot/lib',f'-Wl,-rpath-link,{ROOT}/.local/build_sysroot/lib']
 cmd=[str(CC),*common,'-fPIC','-fvisibility=hidden','-shared','-Wl,--hash-style=sysv,-soname,yuy2_1080_v43chunk.so,--no-undefined','-o',str(OUT/'yuy2_1080_v43chunk.so'),str(OUT/'yuy2_640.c'),'-DRAW_FRAME_CONVERSION_ONLY','-DRAW_LIVE_TARGET_ARM',f'-I{WORK}',str(WORK/'vga_resize.c'),str(WORK/'yc_port.c'),str(WORK/'yc_unpack.c'),str(WORK/'vga_contract.c'),str(WORK/'sony_yc_sds.c'),str(WORK/'sony_yc_metadata.c'),'-l:libc.so.6','-l:libdl.so.2','-l:libpthread-2.11.2.so','-lgcc']
+if args.telemetry:
+    cmd.insert(1, '-DZV_TELEMETRY')
 subprocess.run(cmd,check=True)
 
 from persistent_stream import build as build_stream
@@ -79,6 +82,16 @@ for staged_name, artifact in artifact_guards.items():
     )
     if replacements != 1:
         raise ValueError('Expected one installer guard for ' + staged_name)
+    target = {
+        'yuy2_1080_v43chunk.so': ('lib/.yuy2_v43.new', 'lib/yuy2_1080_v43chunk.so'),
+        'libInfraStreamingUsb.v43.so': ('lib/.libInfraStreamingUsb.v43.new', 'lib/libInfraStreamingUsb.so'),
+        'usbg_video.v43.ko': ('kmod/.usbg_video.v43.new', 'kmod/usbg_video.ko'),
+    }
+    for path in target[staged_name]:
+        pattern = r'(?m)^(guard /usr/' + re.escape(path) + r' )[0-9a-f]{32}$'
+        install_template, count = re.subn(pattern, lambda m: m[1] + digest, install_template)
+        if count != 1:
+            raise ValueError('Missing destination guard for ' + path)
 (OUT / 'install.sh').write_bytes(install_template.replace('\r\n', '\n').encode('utf-8'))
 shutil.copyfile(rollback_template, OUT / 'rollback.sh')
 (OUT / 'README.md').write_bytes(
@@ -106,6 +119,10 @@ manifest=dict(status='BUILT_NOT_HARDWARE_VERIFIED',deployment='NOT_INSTALLED',re
  required_dmm_config_md5='9f197ff9b300e49ab531b6f9e794253e',
  source_requires_1920x1080=True, high_depth_target_deferred_by_user=True,
  physical_pool_sizes_changed=False, live_allocation_availability_unverified=True, chunk_bytes=614400, transport_fragments_per_frame=7, dmm_aliases_unchanged=True,files={})
+if args.telemetry:
+    manifest.update(diagnostic_revision=True, telemetry='ZVTM0001', picture_rows=1079)
+    with (OUT/'README.md').open('ab') as f:
+        f.write(b'\nDiagnostic build. Last YUY2 row carries ZVTM0001. Exclusively uses /proc/tmonitor and replaces its window during streaming.\n')
 for name in ['yuy2_1080_v43chunk.so','libInfraStreamingUsb.so','usbg_video.ko','install.sh','rollback.sh','README.md']:
  data=(OUT/name).read_bytes();manifest['files'][name]=dict(bytes=len(data),md5=hashlib.md5(data).hexdigest(),sha256=hashlib.sha256(data).hexdigest())
 temporary_manifest = OUT / 'manifest.json.tmp'

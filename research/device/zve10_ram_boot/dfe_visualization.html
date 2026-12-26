@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DFE subsystem — inside the CXD90057 DFE</title>
+<style>
+  body { font-family: "Segoe UI", system-ui, sans-serif; background: #10151c; color: #d7e0ea; margin: 22px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 20px 0 8px; }
+  .sub { color: #8fa3b8; font-size: 13px; margin-bottom: 14px; max-width: 1020px; line-height: 1.5; }
+  .row { display: flex; align-items: stretch; gap: 0; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
+  .blk { background: #1a232f; border: 1px solid #33465c; border-radius: 8px; padding: 10px 11px; width: 176px; flex: 0 0 176px; }
+  .blk.fin { border-color: #2fae6e; box-shadow: 0 0 0 1px #2fae6e inset; }
+  .blk.edge { border-style: dashed; opacity: .75; }
+  .blk h3 { margin: 0 0 2px; font-size: 13px; }
+  .blk .addr { color: #7dd3fc; font-size: 11px; font-family: Consolas, monospace; margin-bottom: 6px; }
+  .blk p { margin: 3px 0; font-size: 11.5px; color: #a9bccd; line-height: 1.45; }
+  .blk code { color: #cfe3f5; font-size: 11px; }
+  .arrow { align-self: center; color: #6b8299; font-size: 16px; padding: 0 4px; white-space: nowrap; }
+  .badge { display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .04em; padding: 2px 7px; border-radius: 10px; margin-bottom: 6px; }
+  .b-fin { background: #14532d; color: #86efac; }
+  .b-run { background: #1e3a5f; color: #93c5fd; }
+  .b-edge { background: #334155; color: #cbd5e1; }
+  table { border-collapse: collapse; font-size: 12px; }
+  th, td { border: 1px solid #33465c; padding: 5px 9px; text-align: left; }
+  th { background: #1a232f; }
+  td.ok { color: #86efac; }
+  td.no { color: #fca5a5; }
+  .note { font-size: 12px; color: #8fa3b8; max-width: 1020px; line-height: 1.55; }
+  code { font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+<h1>Inside the DFE — block-level model</h1>
+<div class="sub">The DFE (<code>0xfc0a0000</code> top, plus SyncSeq at <code>0xfc080000</code>) is the timing and routing block between the sensor link and IIF0/ISP0. This subsystem is finished: the 897-write setup is bit-exact from the stock emulator, and every start/timer input we can pulse has been probed. Data flows left→right; request pulses flow top-down into each SGC.</div>
+
+<h2>Signal path through the DFE</h2>
+<div class="row">
+  <div class="blk edge">
+    <span class="badge b-edge">INPUT</span>
+    <h3>SLVS-EC from sensor</h3>
+    <div class="addr">PHY 0xfc02a000 / 0xfc0f0000</div>
+    <p>Pixel stream in (frozen sensor side)</p>
+    <p>Lock regs <code>fc0f00ac/b0</code></p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">SETUP BIT-EXACT</span>
+    <h3>SIF</h3>
+    <div class="addr">0xfc0a3000</div>
+    <p>Lane map <code>76543210</code>, SIF2 ctrl/trig <code>3210/3214</code></p>
+    <p>Runner pulses <code>3008=0x100→0</code>, <code>3214=0x200000</code> at entry</p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">SETUP BIT-EXACT</span>
+    <h3>IFMT window</h3>
+    <div class="addr">0xfc0a1c00 / 1d00 / 1e00</div>
+    <p>Three channel windows, 76 writes in emu setup</p>
+    <p>Geometry/timing words only — no buffer addresses</p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">SETUP BIT-EXACT</span>
+    <h3>Crossbar</h3>
+    <div class="addr">0xfc0a0150 (in) / 0170 (out)</div>
+    <p>Routes IFMT output toward IIF0/FOPD path</p>
+    <p><code>0150=0x00040000</code>, <code>015c=0x02000000</code>, <code>0160=0x00020400</code></p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">SETUP BIT-EXACT</span>
+    <h3>FOPD</h3>
+    <div class="addr">0xfc0ad600</div>
+    <p>Frame output control; start <code>d610=1</code></p>
+    <p>Window <code>d620..d654</code> in emu setup</p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk edge">
+    <span class="badge b-edge">OUTPUT</span>
+    <h3>To IIF0 (next subsystem)</h3>
+    <div class="addr">0xf3120000</div>
+    <p>Decoder + IIF0 SGC2/SGC3 live here — not yet modelled</p>
+  </div>
+</div>
+
+<h2>Timing generators (the SGCs) and their start requests</h2>
+<div class="row">
+  <div class="blk fin">
+    <span class="badge b-fin">EMU SETUP</span>
+    <h3>SyncSeq</h3>
+    <div class="addr">0xfc080000</div>
+    <p><code>EVT_PERIOD +028 = 0x00fffffc</code></p>
+    <p><code>EXT_TRIG_TIMER +0f4</code>: runner 76488 (=frame−lead) vs stock emu 0x2dd266 — <b>probed: no cadence effect</b> under software trigger</p>
+    <p>Counter <code>+030</code> steps per frame cycle</p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">FORMULAS PROVEN</span>
+    <h3>DrvSGC0</h3>
+    <div class="addr">0xfc0a1100</div>
+    <p>Generates XVS/XHS toward sensor (rate follows H, proven B4/B5)</p>
+    <p><code>HV_CYCLE +020 = (H−1) | (Vtot−1)&lt;&lt;16</code></p>
+    <p><code>+024 = H−101</code> · frame count <code>+028</code> (the “sync” counter)</p>
+    <p>Start <code>1110</code> bit0 req / bit16 running</p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">EMU SETUP</span>
+    <h3>RcvSgc</h3>
+    <div class="addr">0xfc0a1200</div>
+    <p>IFMT receiver sync — frame count <code>+028</code> is the 41.7 ms “receiver tick”</p>
+    <p>Start <code>1210=1</code> per submission</p>
+    <p>Tick follows H×2860; <b>not</b> SGC0 V (probed)</p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">EMU SETUP</span>
+    <h3>LnkSgc</h3>
+    <div class="addr">0xfc0a1300</div>
+    <p>Link timing window <code>1320..13fc</code></p>
+    <p><code>BOF +0dc = 0</code> cleared per submission; trigger field <code>13d0=(H/6)&lt;&lt;20</code></p>
+    <p>Start <code>1310=1</code></p>
+  </div>
+  <div class="arrow">→</div>
+  <div class="blk fin">
+    <span class="badge b-fin">EMU SETUP</span>
+    <h3>ZPD SGC</h3>
+    <div class="addr">0xfc0a1400</div>
+    <p>Window <code>1404..14fc</code>, start <code>1410=1</code></p>
+    <p>Enabled via core bit 3 (<code>0xfc0a0000</code> W1S)</p>
+  </div>
+</div>
+<p class="note">Per-frame submission (<code>b5_submit_upstream</code>): <code>BOF=0 → FOPD d610=1 → ZPD 1410=1 → LnkSgc 1310=1 → RcvSgc 1210=1</code>. Edge-vs-level probe: identical cadence. Stock aux-timer tail (<code>0xfc0982a0=0, 098280=3, 099110=1</code>): identical cadence. Timer gates at <code>0xfc098800</code> (set/clr) and aux <code>0xfc099100</code> are written once at route enable, not per frame.</p>
+
+<h2>Top-level control</h2>
+<div class="row">
+  <div class="blk fin">
+    <span class="badge b-fin">EMU SETUP</span>
+    <h3>Core enables</h3>
+    <div class="addr">0xfc0a0000 / 0004</div>
+    <p>W1S set / W1C clear — never read-modify-write the set register</p>
+    <p>Bridge enables <code>+0200/+0204</code>, err mask <code>+0560</code></p>
+  </div>
+  <div class="arrow">·</div>
+  <div class="blk fin">
+    <span class="badge b-fin">EMU SETUP</span>
+    <h3>IRQ bank</h3>
+    <div class="addr">0xfc0a0010..0030</div>
+    <p>Status/clear/enable pairs; runner masks sequencer IRQ and polls instead</p>
+  </div>
+  <div class="arrow">·</div>
+  <div class="blk">
+    <span class="badge b-run">RUNNER FUNCTIONS</span>
+    <h3>PLL / PHY / SGC1</h3>
+    <div class="addr">0xfc021000 / 0xfc02a000 / SGC1 top</div>
+    <p>Clocked by runner code (<code>dfe_crg_and_pll_init</code>, <code>camcore_sgc1_start_mode1</code>), not the emu generator — the one DFE-adjacent area not bit-exact from stock setup</p>
+  </div>
+</div>
+
+<h2>The only H/V-dependent setup registers</h2>
+<table>
+  <tr><th>Register</th><th>B5 (1050×2860)</th><th>B4 (840×2860)</th><th>H=525 (emu)</th><th>Vtot=1430 (emu)</th><th>Rule</th></tr>
+  <tr><td><code>0xfc0a1120</code> DrvSGC0 HV_CYCLE</td><td>0x04190b2b</td><td>0x03470b2b</td><td>0x020c0b2b</td><td>0x04190595</td><td>(H−1) | (Vtot−1)&lt;&lt;16</td></tr>
+  <tr><td><code>0xfc0a1124</code></td><td>0x3b5</td><td>0x2e3</td><td>0x1a8</td><td>0x3b5</td><td>H−101</td></tr>
+  <tr><td><code>0xfc0a13d0</code> LnkSgc trigger</td><td>0x0af00000</td><td>0x08c00000</td><td>0x05780000</td><td>0x0af00000</td><td>(H/6)&lt;&lt;20</td></tr>
+  <tr><td><code>0xfc0800f4</code> SyncSeq ext timer</td><td>0x2dd266</td><td>0x24a84e</td><td>0x16e92a</td><td>0x16e92a</td><td>emu-generated (≈H×Vtot clocks)</td></tr>
+</table>
+<p class="note">All other 893 setup writes are identical across B4/B5 and invariant when H or V is patched in the generator. Excluded emu ranges: clock/SGC0 writes (runner timing struct replicates them), start writes (replicated + probed), and the <code>0xfc0b3000</code> shuffle LUT (pattern words, no addresses — fixture bases <code>0x20000000/0x4000000</code> appear nowhere in setup).</p>
+
+<h2>DFE probes run (cadence bench, 101 captures each)</h2>
+<table>
+  <tr><th>Change (DFE only)</th><th>Effect</th><th>Model update</th></tr>
+  <tr><td>Stock aux-timer tail per frame</td><td class="no">None — 0/100 consecutive, 83.41 ms</td><td>Aux trigger is not a per-frame gate in this route</td></tr>
+  <tr><td>Edge vs level requests (clear at EOF)</td><td class="no">None — identical pattern</td><td>Requests level-consumed at frame sync</td></tr>
+  <tr><td>SyncSeq timer: stock vs runner value</td><td class="no">None — identical</td><td>Unconsumed under software sequencer trigger</td></tr>
+  <tr><td>SGC0 V halved (2860→1430)</td><td class="no">SGC0 tick ×2; receiver tick unchanged</td><td>Receiver tick set by RcvSgc window/sensor raster following H</td></tr>
+  <tr><td>H halved (1050→525), downstream partly inconsistent</td><td class="no">No captures</td><td>Inconclusive — redo with emu-consistent <code>13d0</code> before blaming sensor link</td></tr>
+</table>
+
+<p class="note">Verdict: <b>nothing inside the DFE drops the alternate tick</b> — requests remain pending during the missed cycle (Codex edges2/decscan logs), and every DFE input we can vary leaves cadence unchanged. The gate that drops ticks sits downstream (IIF0 decoder/ISP0, next subsystems) or in buffer ownership. Sensor stays frozen until then.</p>
+</body>
+</html>

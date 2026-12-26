@@ -33,6 +33,7 @@ STAGE_SPECS: list[tuple[Path, str, bool]] = [
     (REPO_ROOT / ".local/out/zve10-mods/bitrate_boost/BitrateBoost.mod", "/tmp_bt/mods/BitrateBoost.mod", False),
     (REPO_ROOT / ".local/out/zve10-mods/movie_nr/MovieNR.mod", "/tmp_bt/mods/MovieNR.mod", False),
     (REPO_ROOT / ".local/out/zve10-mods/iso_min_ss/IsoMinSS.mod", "/tmp_bt/mods/IsoMinSS.mod", False),
+    (REPO_ROOT / ".local/out/zve10-mods/raw_arw_usb3/RawARWUSB3.mod", "/tmp_bt/mods/RawARWUSB3.mod", False),
 ]
 
 
@@ -63,9 +64,14 @@ def _sh(raw, cmd: str, *, hard: float = 30.0) -> str:
     return _pump(raw, idle=1.5, hard=hard, until=f"\n{marker}")
 
 
-def deploy(*, check_only: bool = False) -> None:
+def deploy(*, check_only: bool = False, with_raw_usb3: bool = False) -> None:
+    specs = list(STAGE_SPECS)
+    if with_raw_usb3:
+        specs.append(
+            (REPO_ROOT / "research/firmware/dwc3_raw_usb3/raw_usb3_composite.ko", "/tmp_bt/raw_usb3.ko", False)
+        )
     expected: dict[str, tuple[bytes, str, bool]] = {}
-    for local_path, remote_path, is_exec in STAGE_SPECS:
+    for local_path, remote_path, is_exec in specs:
         if not local_path.is_file():
             raise FileNotFoundError(f"Missing local artifact: {local_path}")
         raw = local_path.read_bytes()
@@ -92,7 +98,7 @@ def deploy(*, check_only: bool = False) -> None:
             dev.setTerminalEnable(False)
 
         # 2. Binary bulk upload via Senser writeFile
-        print("=== Uploading 10 files via Senser writeFile ===", flush=True)
+        print(f"=== Uploading {len(expected)} files via Senser writeFile ===", flush=True)
         t0 = time.time()
         for remote_path, (data, md5, _is_exec) in expected.items():
             t1 = time.time()
@@ -140,6 +146,20 @@ def deploy(*, check_only: bool = False) -> None:
             print(post.strip(), flush=True)
             if not check_only and ("MLV2_RESULT=0" not in post or "STATE hooks=v2" not in post):
                 raise RuntimeError(f"Post-install check failed:\n{post}")
+            if with_raw_usb3 and not check_only:
+                print("=== Loading Composite RawUSB3 Backend ===", flush=True)
+                ins_cmd = (
+                    "rmmod raw_usb3 2>/dev/null; rmmod raw_uvc 2>/dev/null; "
+                    "insmod /tmp_bt/raw_usb3.ko && "
+                    "IFS=: read M m < /sys/class/misc/raw_usb3/dev && "
+                    "/bin/busybox rm -f /tmp_bt/raw_usb3 && "
+                    "/bin/busybox mknod /tmp_bt/raw_usb3 c $M $m && "
+                    "/bin/busybox ls -l /tmp_bt/raw_usb3; echo INS_RC=$?"
+                )
+                ins1 = _sh(raw, ins_cmd)
+                print(ins1.strip(), flush=True)
+                if "INS_RC=0" not in ins1:
+                    raise RuntimeError(f"insmod/mknod /tmp_bt/raw_usb3.ko failed:\n{ins1}")
             print("DEPLOY_ZVE10_RAM_OK", flush=True)
         finally:
             try:
@@ -153,5 +173,6 @@ def deploy(*, check_only: bool = False) -> None:
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--check-only", action="store_true", help="Stage files and run mlv2_guard check only")
+    p.add_argument("--with-raw-usb3", action="store_true", help="Also stage and insmod raw_usb3_composite.ko and create /tmp_bt/raw_usb3 in the same session")
     args = p.parse_args()
-    deploy(check_only=args.check_only)
+    deploy(check_only=args.check_only, with_raw_usb3=args.with_raw_usb3)

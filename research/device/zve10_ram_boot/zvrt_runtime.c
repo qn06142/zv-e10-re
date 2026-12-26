@@ -27,6 +27,13 @@ struct zvrt_irq_entry {
 
 static struct zvrt_irq_entry irq_table[256];
 
+/* GCC can lower aggregate initialization to memset even with -ffreestanding. */
+void *memset(void *dst, int value, size_t bytes) {
+    volatile unsigned char *p = dst;
+    while (bytes--) *p++ = (unsigned char)value;
+    return dst;
+}
+
 uint32_t zvrt_timer_ticks(void) {
     return *zvrt_reg(TIMER_READ_ADDR);
 }

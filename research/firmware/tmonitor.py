@@ -24,10 +24,9 @@ modules to the tasks they run.
 long session; the trace is ~2,000 lines and arrives with a marker like
 ``[1002 lines omitted, see zve10_shell.log]`` in its place.
 
-**Each read is a fresh live window**, about 46 ms wide. Two reads give different
-start timestamps and different counts, so this is not a stored snapshot replayed.
-The absolute timestamps are boot-relative and differ per read; only the shape of
-the trace repeats.
+**Reads can repeat a saved window or return no records.** See
+docs/ACCESS_AND_TOOLS.md for bounded rearming. Compare boot-relative
+timestamps before treating repeated reads as independent samples.
 
 **Capture it before running anything else.**  ``zve10_shell.py`` opens
 ``zve10_shell.log`` with mode ``"w"``, so *every* session truncates the previous

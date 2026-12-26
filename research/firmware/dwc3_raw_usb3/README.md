@@ -41,3 +41,19 @@ python run_raw_usb3.py
 # or (from a fresh Mass Storage boot):
 python run_raw_uvc.py
 ```
+
+## RAW USB Only driver
+
+Build the composite capture variant for use with `RawUSBOnly.mod`. It uses
+the camera's RAW frame extents and skips the synthetic benchmark buffer pool.
+Run these commands from this directory:
+
+```powershell
+arm-none-eabi-gcc -marm -march=armv5te -mfloat-abi=soft -fno-common -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -O2 -Wall -Wextra -Werror -DRAW_COMPOSITE -DRAW_CAPTURE_ONLY -c raw_usb3.c -o raw_usb3_capture.ko
+python run_raw_usb3.py --capture-only
+python capture_arw_usb3.py --composite
+```
+
+Load the driver in Mass Storage mode, then switch to PC Remote for the
+composite RAW interface. The loader stages the driver under `/tmp_bt`.
+Wait for the receiver to report the RAW interface before taking a photo.

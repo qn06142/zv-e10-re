@@ -18,6 +18,9 @@ extern int *__errno_location(void);
 
 #define FRAME_BYTES (1920u*1080u*2u)
 #define CHUNK_BYTES 614400u
+#ifdef ZV_TELEMETRY
+#include "usb_telemetry.h"
+#endif
 #define CHUNK_TAG 0x20000000u
 #define CHUNK_FID 0x40000000u
 #define CHUNK_MORE 0x80000000u
@@ -365,6 +368,10 @@ static int produce(void *self,void *info) {
   sched_yield();return 4;
  }
  raw_errors=0;
+#ifdef ZV_TELEMETRY
+ if(frame_offset+chunk==FRAME_BYTES && chunk>=3840)
+  telemetry_row((u8*)pixels+chunk-3840,sequence);
+#endif
  if(!frame_offset && (frames<3 || frames%30==0))log3("RAW_BYTES",sequence,raw_offset,FRAME_BYTES);
  __asm__ volatile("dmb sy" ::: "memory");
  if(frame_offset && sequence!=frame_sequence){log3("FRAME_SEQUENCE_CHANGED",sequence,frame_sequence,frame_offset);request_failure(44);return 4;}
