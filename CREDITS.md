@@ -86,6 +86,36 @@ These are checked out locally and git-ignored. They informed the work and are
 credited here rather than copied in, because copying them would fork someone
 else's project and bloat this one.
 
+**[`AlphaPrism-dev/prism-research`](https://github.com/AlphaPrism-dev/prism-research)** —
+lead developer **ivica00** and contributors. Core CXD90057 / IMX284 hardware
+reverse engineering (DFE, IIF0, ISP0, AIF3, DMM `0x347`), the Senser harness
+pattern, and `raw_usb3` / DWC3 USB 3.0 transport foundations that the 4K Bayer
+pipeline is built on. Consulted and credited; not copied into this tree.
+
+**[`nolan2628/ZVE10-Plugin`](https://github.com/nolan2628/ZVE10-Plugin) and
+[`nolan2628/ZVE10-Astra-Public`](https://github.com/nolan2628/ZVE10-Astra-Public)** —
+Nolan's parallel ZV-E10 `av-cam` modding work (the ZVE10-Plugin / Astra
+line), including UI/Open Gate research and ZVP-Tool RAW work. Consulted as
+prior art for the firmware-modding and open-gate directions; credited here
+rather than copied in.
+
+**[`chocotan/zve10-qemu`](https://github.com/chocotan/zve10-qemu)** — the QEMU
+11.1.2 CXD90045 emulator audited in `docs/hardware/EXTERNAL_ZVE10_QEMU.md`
+(pinned at remote HEAD `42554a6…`) and ported natively to Windows for the
+offline boot/menu work. Its machine model is corroboration and leads; hardware
+claims in this repo rest on native reads, not on the emulator.
+
+**[`cokeenet/zve10-qemu`](https://github.com/cokeenet/zve10-qemu)** — the
+BootROM serial-injection → stage1 USB fastboot → stage2 eMMC recovery
+toolkit (Pico wiring, `PROTOCOL.md`, partition-rescue procedures) that the
+November brick recoveries were built against. Hardware-verified upstream;
+used as a toolkit and reference, not vendored.
+
+**[`dino2048/zv-e10-toolkit`](https://github.com/dino2048/zv-e10-toolkit)** —
+the checked user-partition recovery procedure (`fastboot/docs/recovery.md`)
+referenced by `docs/ACCESS_AND_TOOLS.md` for offline-verification and
+restore workflows.
+
 **[`nex-hack`](https://github.com/erik-smit/nex-hack)** — **Erik Smit**
 (<erik-smit>), also published at
 [personal-view.com/faqs/sony-hack](http://www.personal-view.com/faqs/sony-hack/).
